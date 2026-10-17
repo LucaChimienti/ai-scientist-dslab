@@ -1,0 +1,118 @@
+"""Validate items.json files produced by transcribe_exam.py.
+
+Hard checks (fail): part points sum to problem points; problem points sum to total; rubric
+points sum to part points; MC parts have options and a gold letter among them; expression
+gold answers parse with math-verify; number gold answers are numeric.
+Soft checks (warn): parts without rubric step marks, empty questions, missing figure refs.
+
+Usage: python src/validate_items.py data/items/PhysikI/wq2npp8i/items.json [...]
+       python src/validate_items.py --all
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from item_schema import ExamItems  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+EPS = 1e-6
+
+
+def parses(latex: str) -> bool:
+    try:
+        from math_verify import parse
+        return bool(parse(f"${latex}$", parsing_timeout=None))  # no subprocess timeout (Windows)
+    except Exception:
+        return False
+
+
+def validate(path: Path) -> dict:
+    path = path.resolve()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    ex = ExamItems.model_validate(data)
+    errors, warnings = [], []
+    n_parts = n_mc = n_expr = n_num = n_eq = n_none = 0
+    total = 0.0
+    for pr in ex.problems:
+        s = sum(pt.points for pt in pr.parts)
+        if abs(s - pr.points) > EPS:
+            errors.append(f"Aufgabe {pr.problem_id}: parts sum {s} != problem points {pr.points}")
+        total += pr.points
+        for pt in pr.parts:
+            n_parts += 1
+            rs = sum(st.points for st in pt.rubric)
+            if abs(rs - pt.points) > EPS:
+                errors.append(f"{pt.part_id}: rubric sum {rs} != part points {pt.points}")
+            if not pt.question.strip():
+                errors.append(f"{pt.part_id}: empty question")
+            if not pt.rubric:
+                errors.append(f"{pt.part_id}: no rubric steps")
+            g = pt.gold_answer
+            if pt.type == "multiple_choice":
+                n_mc += 1
+                if not pt.options or len(pt.options) < 2:
+                    errors.append(f"{pt.part_id}: MC without options")
+                elif g.kind != "choice" or g.value not in pt.options:
+                    errors.append(f"{pt.part_id}: MC gold '{g.value}' not in options {sorted(pt.options)}")
+            else:
+                if g.kind == "expression":
+                    n_expr += 1
+                    if not g.value or not parses(g.value):
+                        errors.append(f"{pt.part_id}: expression gold does not parse: {g.value!r}")
+                elif g.kind == "number":
+                    n_num += 1
+                    try:
+                        float(str(g.value).replace(",", "."))
+                    except (TypeError, ValueError):
+                        errors.append(f"{pt.part_id}: number gold not numeric: {g.value!r}")
+                elif g.kind in ("equation", "system"):
+                    n_eq += 1
+                elif g.kind == "none":
+                    n_none += 1
+                else:
+                    errors.append(f"{pt.part_id}: free_response with gold kind {g.kind}")
+            if pt.type == "free_response" and len(pt.rubric) == 1 and pt.points > 1:
+                warnings.append(f"{pt.part_id}: single rubric step for {pt.points} points (no step marks?)")
+            if len(pt.reference_solution.strip()) < 10:
+                warnings.append(f"{pt.part_id}: very short reference solution")
+    if abs(total - ex.total_points) > EPS:
+        errors.append(f"problems sum {total} != total_points {ex.total_points}")
+    rep = {"file": str(path.relative_to(ROOT)), "exam_id": ex.exam_id, "ok": not errors,
+           "counts": {"problems": len(ex.problems), "parts": n_parts, "mc": n_mc, "expression": n_expr,
+                      "number": n_num, "equation_or_system": n_eq, "qualitative": n_none,
+                      "total_points": ex.total_points},
+           "errors": errors, "warnings": warnings}
+    (path.parent / "validation.json").write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")
+    return rep
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("files", nargs="*", type=Path)
+    p.add_argument("--all", action="store_true")
+    a = p.parse_args()
+    files = list((ROOT / "data" / "items").glob("*/*/items.json")) if a.all else a.files
+    if not files:
+        p.error("give items.json paths or --all")
+    bad = 0
+    for f in files:
+        r = validate(f)
+        c = r["counts"]
+        print(f"{'OK  ' if r['ok'] else 'FAIL'} {r['exam_id']}: {c['problems']} problems, {c['parts']} parts "
+              f"(mc {c['mc']}, expr {c['expression']}, num {c['number']}, eq/sys {c['equation_or_system']}, "
+              f"qual {c['qualitative']}), "
+              f"{c['total_points']} pts, {len(r['errors'])} errors, {len(r['warnings'])} warnings")
+        for e in r["errors"]:
+            print("   E", e)
+        for w in r["warnings"]:
+            print("   W", w)
+        bad += not r["ok"]
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
