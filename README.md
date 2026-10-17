@@ -1,0 +1,66 @@
+# AI Scientist for D-PHYS — ETH Data Science Lab, Fall 2026 (project #23)
+
+Benchmark and harness for open-weight LLMs on real ETH physics exams: collect exams and
+official solutions, turn them into machine-readable scored items, let models answer through
+a shared harness, score the answers, and measure what harness engineering adds.
+Supervisor: Dr. Arnout Devos (ETH AI Center). Private repository.
+
+**Data rules (non-negotiable):** exams, solutions and results never leave this machine
+except through private ETH channels; solutions and rubrics go only to open models on the
+Swiss AI endpoint; keys and cookies live only in the git-ignored `.env`.
+Details: `docs/supervisor-message.md`.
+
+## Setup from scratch
+
+1. **Clone** this repo (private, GitHub) and create a Python 3.12 environment:
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. **Secrets:** copy `.env.example` to `.env` and fill in
+   - `SWISSAI_API_KEY` from https://serving.swissai.svc.cscs.ch/ (sign in with ETH account)
+   - `VMP_COOKIE` from a logged-in browser session on https://exams.vmp.ethz.ch/
+     (procedure in `docs/vmp-download.md`; the cookie expires, refresh on 401)
+   Check the endpoint: `python src/swissai_check.py`
+3. **Starter toolkit** (needs ETH VPN): clone Devos' `command_line_scoring`, branch
+   `openai-compatible-endpoints`, into `external/` and run its demo.
+   Instructions and Windows fixes: `docs/toolkit-notes.md`.
+4. **Exams:** build the catalogue and download PDFs into `data/raw/vmp/` (git-ignored):
+   ```bash
+   python src/vmp_download.py --list
+   python src/vmp_download.py --download --slugs PhysikI PhysikII
+   ```
+5. **Items:** transcribe one exam + official solution into `data/items/<course>/<stem>/items.json`
+   and validate it:
+   ```bash
+   python -X utf8 src/transcribe_exam.py --course PhysikI --exam wq2npp8i
+   python -X utf8 src/validate_items.py data/items/PhysikI/wq2npp8i/items.json
+   ```
+   Model outputs are not bit-reproducible: the **frozen, validated `data/items/` set is shared
+   between team members through a private ETH share, not regenerated**.
+
+## Repository map
+
+| Path | Content |
+|---|---|
+| `docs/project-brief.md` | course and project description (from the kickoff slides) |
+| `docs/supervisor-message.md` | supervisor's kickoff message, annotated: data and key rules |
+| `docs/resources.md` | all links |
+| `docs/toolkit-notes.md` | the starter grading toolkit: what it is, how it maps to our benchmark, endpoint compatibility |
+| `docs/vmp-download.md` | exam source (VMP collection), access model, download procedure, what we have |
+| `docs/exam-structure.md` | how the exams and solutions are built; scoring design (exact match + symbolic check + LLM judge) |
+| `docs/transcription-pipeline.md` | PDF → items pipeline, code map, known issues, results per exam |
+| `docs/decisions.md` | decision log and open questions |
+| `src/swissai.py` | client for the Swiss AI endpoint (throttle, retry, thinking switch) |
+| `src/swissai_check.py` | capability probe of the endpoint |
+| `src/vmp_download.py` | exam catalogue and PDF downloader |
+| `src/item_schema.py` | item format (Pydantic) |
+| `src/transcribe_exam.py` | two-stage transcription (vision → Markdown, text → structured items) |
+| `src/pdf_mc_answers.py` | deterministic MC gold answers from PDF fonts |
+| `src/validate_items.py` | consistency checks on items files |
+| `data/` | git-ignored: `raw/` PDFs, `items/` transcribed items, `results/` later |
+| `external/` | git-ignored: cloned reference repos |
+
+## Key dates
+
+Check-in #1 Tue 20 Oct 2026 · Check-in #2 Tue 17 Nov · Poster session Tue 15 Dec ·
+Written report due Fri 18 Dec.
