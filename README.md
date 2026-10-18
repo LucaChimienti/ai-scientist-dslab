@@ -40,6 +40,24 @@ Details: `docs/supervisor-message.md`.
 
 ## Repository map
 
+For the multimodal baseline, prepare a benchmark and answer its exams with:
+
+```bash
+python src/baseline_multimodal_harness/prepare_solutions.py --exams PhysikI/wq2npp8i PhysikI/60x4y4xe --dry-run
+python -u src/baseline_multimodal_harness/prepare_solutions.py --exams PhysikI/wq2npp8i PhysikI/60x4y4xe
+python src/baseline_multimodal_harness/run_benchmark.py --list-models
+python -u src/baseline_multimodal_harness/run_benchmark.py --benchmark-file data/prepared_solutions/benchmark_exams.txt --model RCP-AIaaS/zai-org/GLM-5.3-Flash
+```
+
+Preparation publishes validated solutions in `data/prepared_solutions/` and appends
+successful exam IDs to `benchmark_exams.txt`. Answering sends only ordered exam
+images, one exam per request; each result is then graded (MC locally, free response
+by GLM 5.3). Results and grades live in `data/mulidmodal_hanress_benchmark/`, grouped
+by model, exam, and run. The benchmark score is the mean of each exam's percentage.
+See
+[the batch and evaluation instructions](src/baseline_multimodal_harness/README.md)
+for caching, dry runs, resume, model settings, and output paths.
+
 | Path | Content |
 |---|---|
 | `docs/project-brief.md` | course and project description (from the kickoff slides) |
@@ -57,6 +75,7 @@ Details: `docs/supervisor-message.md`.
 | `src/transcribe_exam.py` | two-stage transcription (vision → Markdown, text → structured items) |
 | `src/pdf_mc_answers.py` | deterministic MC gold answers from PDF fonts |
 | `src/validate_items.py` | consistency checks on items files |
+| `src/baseline_multimodal_harness/` | batch solution preparation, multimodal answering, and JSON evaluation |
 | `data/` | git-ignored: `raw/` PDFs, `items/` transcribed items, `results/` later |
 | `external/` | git-ignored: cloned reference repos |
 
