@@ -76,6 +76,9 @@ metadata (course, year, language, difficulty, question type) alongside it.
   works and reads the page correctly on `gemma-4-31B-it`, `Qwen3.8-27B`,
   `Apertus-v1.5-70B` (answered, but sloppily), `Kimi-K2.7-Code`.
   **Text-only** (HTTP 400 "not a multimodal model"): `Nemotron-3-Super-120B`, `GLM-5.3`.
+  **Re-test 2026-10-22** (dummy image "7 + 5 = ?"): also multimodal: `RCP-AIaaS/zai-org/GLM-5.3-Flash`,
+  `RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash`, `RCP-AIaaS/Qwen/Qwen3.5-397B-A17B`. Still text-only (HTTP 400):
+  `GLM-5.2`, `GLM-5.3`, Nemotron. `gpt-oss-120b` accepts image parts but answers without seeing them ("42").
   ⇒ a text-based item format is required anyway to benchmark all models; images are an
   optional extra for figure-heavy questions and for a vision judge.
 
