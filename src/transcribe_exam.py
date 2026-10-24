@@ -21,8 +21,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from typing import Optional
+
 import fitz  # pymupdf
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from item_schema import ExamItems, Problem  # noqa: E402
@@ -111,16 +113,35 @@ def render_pages(pdf: Path, out_dir: Path, prefix: str, dpi: int) -> list[Path]:
     return paths
 
 
+def looks_degenerate(text: str) -> bool:
+    """Repetition loop detector: a page transcript should never be mostly one repeated token."""
+    words = text.split()
+    if len(words) < 200:
+        return False
+    unique_ratio = len(set(words)) / len(words)
+    longest_run = max_run = 1
+    for a, b in zip(words, words[1:]):
+        longest_run = longest_run + 1 if a == b else 1
+        max_run = max(max_run, longest_run)
+    return unique_ratio < 0.15 or max_run > 40
+
+
 def transcribe_page(png: Path, md_path: Path, force: bool) -> dict:
     if md_path.exists() and not force:
         return {"page": png.name, "cached": True}
-    reply = chat(MODELS["vision"], [{"role": "user", "content": [image_part(png.read_bytes()),
-                                                                  {"type": "text", "text": PAGE_PROMPT}]}],
-                 max_tokens=6000, temperature=0.0)
-    text = reply.text.strip()
-    text = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", text)  # strip fences if any
+    content = [image_part(png.read_bytes()), {"type": "text", "text": PAGE_PROMPT}]
+    for attempt, (max_tokens, temperature) in enumerate([(6000, 0.0), (3000, 0.3)]):
+        reply = chat(MODELS["vision"], [{"role": "user", "content": content}], max_tokens=max_tokens,
+                     temperature=temperature, timeout=240)
+        text = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", reply.text.strip())  # strip fences if any
+        if not looks_degenerate(text):
+            break
+        print(f"    {png.name}: degenerate output (repetition), retry {attempt + 1}")
+    else:
+        text = f"[TRANSCRIPTION FAILED: repetition loop on {png.name}]"
     md_path.write_text(text, encoding="utf-8")
-    return {"page": png.name, "cached": False, "in": reply.input_tokens, "out": reply.output_tokens, "s": reply.seconds}
+    return {"page": png.name, "cached": False, "in": reply.input_tokens, "out": reply.output_tokens, "s": reply.seconds,
+            "degenerate": text.startswith("[TRANSCRIPTION FAILED")}
 
 
 def stage1(pdf: Path, out: Path, prefix: str, dpi: int, workers: int, force: bool) -> tuple[Path, list[dict]]:
@@ -141,17 +162,68 @@ def stage1(pdf: Path, out: Path, prefix: str, dpi: int, workers: int, force: boo
 PROBLEM_HEADING = re.compile(r"^\W*Aufgabe\s+(\d+)\s*[:.]", re.I | re.M)
 
 
-def split_problems(md: str) -> tuple[str, dict[str, str]]:
-    """Split a transcript at 'Aufgabe N:' headings. Returns (front matter, {N: text})."""
-    hits = list(PROBLEM_HEADING.finditer(md))
-    if not hits:
-        return md, {}
-    front = md[: hits[0].start()]
+class TocEntry(BaseModel):
+    problem_id: str = Field(description="short id: '1', '2', ... or the exam's own label like 'O1', 'S2'")
+    heading: str = Field(description="the COMPLETE heading line of this top-level problem, copied verbatim from "
+                                     "the transcript (including any '#', '**', numbering and points)")
+    points: Optional[float] = Field(None, description="total points of the problem if printed in the heading or cover table")
+
+
+class Toc(BaseModel):
+    problems: list[TocEntry]
+
+    @model_validator(mode="after")
+    def _unique(self):
+        ids = [p.problem_id for p in self.problems]
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise ValueError(f"problem_id must be unique within the exam; duplicates: {dup}. Use the exam's own "
+                             "section labels (e.g. 'O1', 'S1', 'Q1' or 'A1', 'B2') to disambiguate.")
+        return self
+
+
+TOC_PROMPT = """You are given the Markdown transcript of an exam document (exam or its official solution).
+List its TOP-LEVEL problems ("Aufgabe", "Problem", "Exercise", "Question", or labelled sections like
+"O1", "S2"), in document order. Multiple-choice blocks count as ONE problem (their sub-items 1.1, 1.2
+are not top-level). Skip cover pages, instructions, formula sheets and answer grids.
+For each problem give its id (UNIQUE within the exam: if the exam has sections with their own
+numbering, use labels like "O1", "S1", "Q1" or "A1", "B1"), its total points if known, and the heading
+line copied VERBATIM (exactly as the line appears, so it can be found by string search).
+Return JSON: {"problems": [...]}."""
+
+
+def split_problems(md: str, out: Path, tag: str) -> tuple[str, dict[str, str]]:
+    """Split a transcript into top-level problems. The table of contents (verbatim heading lines) comes
+    from a small model call; the text is cut at those lines. Falls back to 'Aufgabe N:' regex."""
+    cache = out / f"toc_{tag}.json"
+    if cache.exists():
+        toc = Toc.model_validate_json(cache.read_text(encoding="utf-8"))
+    else:
+        toc, _ = ask_json(Toc, TOC_PROMPT, f"===== TRANSCRIPT ({tag}) =====\n{md}", out, f"toc_{tag}", 3000)
+        cache.write_text(toc.model_dump_json(indent=1), encoding="utf-8")
+    positions = []
+    for e in toc.problems:
+        h = e.heading.strip()
+        idx = md.find(h)
+        if idx < 0:  # tolerate small transcription differences: match on the first 25 chars after markup
+            core = re.sub(r"^[#*\s]+", "", h)[:25]
+            idx = md.find(core) if core else -1
+        if idx < 0:
+            print(f"  {tag}: heading not found for problem {e.problem_id}: {h[:60]!r}")
+            continue
+        idx = md.rfind("\n", 0, idx) + 1  # start of that line
+        positions.append((idx, e.problem_id))
+    positions.sort()
+    if not positions:
+        hits = list(PROBLEM_HEADING.finditer(md))
+        positions = [(h.start(), h.group(1)) for h in hits]
+        if not positions:
+            return md, {}
+    front = md[: positions[0][0]]
     chunks: dict[str, str] = {}
-    for i, h in enumerate(hits):
-        end = hits[i + 1].start() if i + 1 < len(hits) else len(md)
-        n = h.group(1)
-        chunks[n] = chunks.get(n, "") + md[h.start():end]   # a problem may continue after a page break
+    for i, (start, pid) in enumerate(positions):
+        end = positions[i + 1][0] if i + 1 < len(positions) else len(md)
+        chunks[pid] = chunks.get(pid, "") + md[start:end]
     return front, chunks
 
 
@@ -170,9 +242,9 @@ def unwrap(data, model_cls):
     return data
 
 
-# Qwen 3.5 first: GLM 5.3 (thinking off) failed the first attempt on most problems of two exams
-# (elided text, wrapped/truncated JSON) while Qwen 3.5 produced valid output whenever reached.
-STRUCTURE_CHAIN = [MODELS["structure_alt"], MODELS["structure"], "RCP-AIaaS/openai/gpt-oss-120b"]
+# Order by observed speed x reliability: gpt-oss-120b (fast, strong structured output) first;
+# GLM 5.3 is fast but elides long text; Qwen 3.5 is reliable but ~10 min per problem.
+STRUCTURE_CHAIN = ["RCP-AIaaS/openai/gpt-oss-120b", MODELS["structure"], MODELS["structure_alt"]]
 ATTEMPTS_PER_MODEL = 2
 
 
@@ -188,7 +260,7 @@ def ask_json(model_cls, system: str, user: str, out: Path, tag: str, max_tokens:
             if "gpt-oss" in model:
                 kw = {"extra_body": {"reasoning_effort": "low"}}
             reply = chat(model, messages, max_tokens=max_tokens, temperature=0.0,
-                         response_format={"type": "json_object"}, **kw)
+                         response_format={"type": "json_object"}, timeout=900, **kw)
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", reply.text.strip())
             stats = {"model": model, "in": reply.input_tokens, "out": reply.output_tokens, "s": reply.seconds, "attempts": n}
             try:
@@ -212,18 +284,27 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
     if items_path.exists() and not force:
         print("  items.json exists (use --force to redo)")
         return items_path, {"cached": True}
-    exam_front, exam_probs = split_problems(exam_md.read_text(encoding="utf-8"))
-    sol_front, sol_probs = split_problems(sol_md.read_text(encoding="utf-8"))
+    exam_front, exam_probs = split_problems(exam_md.read_text(encoding="utf-8"), out, "exam")
+    sol_front, sol_probs = split_problems(sol_md.read_text(encoding="utf-8"), out, "solution")
     if not exam_probs:
-        raise SystemExit("no 'Aufgabe N' headings found in exam.md; cannot split")
-    print(f"  problems found: exam {sorted(exam_probs)}, solution {sorted(sol_probs)}")
+        raise SystemExit("no top-level problems found in exam.md; cannot split")
+    print(f"  problems found: exam {list(exam_probs)}, solution {list(sol_probs)}")
+    if set(exam_probs) != set(sol_probs):
+        print(f"  WARNING: problem ids differ between exam and solution; unmatched solution text is passed whole")
+        missing = [p for p in exam_probs if p not in sol_probs]
+        if missing and sol_probs:
+            whole = sol_md.read_text(encoding="utf-8")
+            for p in missing:
+                sol_probs[p] = whole  # let the structuring model find the right part
     schema_problem = json.dumps(Problem.model_json_schema(), ensure_ascii=False)
     schema_header = json.dumps(_Header.model_json_schema(), ensure_ascii=False)
 
     # Header (cover sheet): metadata and total points.
     hdr_user = (f"Metadata: {json.dumps(meta, ensure_ascii=False)}\n\nJSON SCHEMA:\n{schema_header}\n\n"
                 f"Fill exam_id, course, semester, professor, language, exam_title, allowed_aids, total_points "
-                f"(from the cover points table) and transcription_notes. Set problems to an empty list.\n\n"
+                f"(the MAXIMUM a student can obtain, from the cover points table), selection_rule (verbatim, if "
+                f"students answer only a subset of the problems; else null) and transcription_notes. "
+                f"Set problems to an empty list.\n\n"
                 f"===== EXAM COVER PAGES =====\n{exam_front}")
     header, hs = ask_json(_Header, STRUCTURE_PROMPT, hdr_user, out, "header", 4000)
 
@@ -236,14 +317,26 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
                 f"===== EXAM, Aufgabe {n} (transcribed) =====\n{exam_probs[n]}\n\n"
                 f"===== OFFICIAL SOLUTION, Aufgabe {n} (transcribed) =====\n{sol_probs.get(n, '(no solution found for this problem)')}")
         prob, st = ask_json(Problem, STRUCTURE_PROMPT, user, out, f"problem_{n}", 16000)
+        prob.problem_id = n  # the table-of-contents id is authoritative (unique across sections)
         cache.write_text(prob.model_dump_json(indent=1), encoding="utf-8")
         print(f"  Aufgabe {n}: {len(prob.parts)} parts, {prob.points} pts ({st['out']} tok, {st['s']} s)")
         return prob, st
 
-    order = sorted(exam_probs, key=int)
+    order = list(exam_probs)  # document order from the table of contents
     with ThreadPoolExecutor(max_workers=workers) as ex:
         results = list(ex.map(one, order))
-    items = ExamItems(**{**header.model_dump(), "problems": [r[0] for r in results]})
+    problems = [r[0] for r in results]
+    for pr in problems:  # cached problem files predate the id fix
+        pass
+    seen: dict[str, int] = {}
+    for pr in problems:
+        for pt in pr.parts:
+            seen[pt.part_id] = seen.get(pt.part_id, 0) + 1
+    for pr in problems:  # make part ids unique across problems ("1a" in O-section and S-section)
+        for pt in pr.parts:
+            if seen[pt.part_id] > 1:
+                pt.part_id = f"{pr.problem_id}.{pt.part_id}"
+    items = ExamItems(**{**header.model_dump(), "problems": problems})
     mc_stats = apply_pdf_mc_answers(items, sol_md.parent)
     items_path.write_text(items.model_dump_json(indent=1), encoding="utf-8")
     return items_path, {"header": hs, "problems": {n: r[1] for n, r in zip(order, results)}, "mc_from_pdf": mc_stats}

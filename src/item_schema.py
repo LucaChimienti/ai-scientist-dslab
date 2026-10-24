@@ -6,6 +6,7 @@ docs/exam-structure.md.
 """
 from __future__ import annotations
 
+import re
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -26,7 +27,8 @@ class GoldAnswer(BaseModel):
                     "(e.g. an equation of motion, a relation between quantities). system: several results "
                     "or equations asked at once (e.g. x_1(t) and x_2(t)), written as LaTeX separated by ';'. "
                     "none: qualitative/explanation/sketch/naming, no checkable final answer.")
-    value: Optional[str] = Field(None, description="choice: the letter. expression: LaTeX of the final result "
+    value: Optional[str] = Field(None, description="choice: the correct option key(s) as they appear in options "
+                                                   "('B', 'iii'; several correct options as 'A,C'). expression: LaTeX of the final result "
                                                    "WITHOUT '=' (e.g. '\\sqrt[3]{GM/\\omega^2}'). number: decimal "
                                                    "value as string. equation/system: full LaTeX with '='.")
     symbol: Optional[str] = Field(None, description="expression: the quantity asked for, LaTeX (e.g. 'r_S').")
@@ -45,8 +47,12 @@ class GoldAnswer(BaseModel):
                              "or put intermediate forms in note")
         if self.kind == "equation" and "=" not in self.value:
             self.kind = "expression"  # mislabelled single result: coerce instead of rejecting
-        if self.kind == "choice" and (not self.value or len(self.value.strip()) > 2):
-            raise ValueError("choice gold answer must be a single option letter")
+        if self.kind == "choice":
+            keys = [k.strip(" .()") for k in re.split(r"[,;/]|\band\b|\bund\b", self.value or "") if k.strip(" .()")]
+            if not keys or any(len(k) > 4 for k in keys):
+                raise ValueError("choice gold answer must be the option key(s) (e.g. 'B', 'iii', or 'A,C' for "
+                                 "multi-select), nothing else")
+            self.value = ",".join(k.upper() for k in keys)
         return self
 
 
@@ -94,6 +100,9 @@ class Part(BaseModel):
             raise ValueError(f"part {self.part_id}: rubric points sum to {s}, but the part has {self.points} points")
         if self.type == "multiple_choice" and not self.options:
             raise ValueError(f"part {self.part_id}: multiple_choice without options")
+        if self.type == "multiple_choice" and self.options:
+            # normalise option keys to upper-case letters ("a)", "(b)" -> "A", "B") so gold letters match
+            self.options = {k.strip(" .()").upper(): v for k, v in self.options.items()}
         return self
 
 
@@ -122,6 +131,9 @@ class ExamItems(BaseModel):
     language: Literal["de", "en", "fr", "it", "mixed"]
     exam_title: Optional[str] = None
     allowed_aids: Optional[str] = Field(None, description="from the cover sheet, verbatim summary")
-    total_points: float = Field(description="total points printed on the cover table")
+    total_points: float = Field(description="maximum points a student can obtain (cover table total)")
+    selection_rule: Optional[str] = Field(None, description="if students must answer only a subset of the problems "
+                                                            "(e.g. 'exactly two questions from each of Optics, Statistical, "
+                                                            "Quantum'), the rule verbatim; null if all problems count")
     problems: list[Problem]
     transcription_notes: Optional[str] = Field(None, description="anything unclear, illegible or ambiguous")

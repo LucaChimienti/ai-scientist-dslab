@@ -30,10 +30,34 @@ def parses(latex: str) -> bool:
         return False
 
 
+def numeric_value(value) -> float | None:
+    """Accept '5.66', '1,5', '1/4', '1.527 \\times 10^{6}', '1.0\\times10^{3}', '3\\cdot 10^8'."""
+    if value is None:
+        return None
+    s = str(value).strip().strip("$")
+    try:
+        return float(s.replace(",", "."))
+    except ValueError:
+        pass
+    try:
+        from math_verify import parse
+        import sympy
+        parsed = parse(f"${s}$", parsing_timeout=None)
+        for p in parsed:
+            if isinstance(p, sympy.Basic) and p.is_number:
+                return float(p)
+    except Exception:
+        return None
+    return None
+
+
 def validate(path: Path) -> dict:
     path = path.resolve()
     data = json.loads(path.read_text(encoding="utf-8"))
     ex = ExamItems.model_validate(data)
+    normalised = ex.model_dump_json(indent=1)
+    if json.loads(normalised) != data:  # schema validators normalised something (e.g. MC letter case)
+        path.write_text(normalised, encoding="utf-8")
     errors, warnings = [], []
     n_parts = n_mc = n_expr = n_num = n_eq = n_none = 0
     total = 0.0
@@ -56,7 +80,7 @@ def validate(path: Path) -> dict:
                 n_mc += 1
                 if not pt.options or len(pt.options) < 2:
                     errors.append(f"{pt.part_id}: MC without options")
-                elif g.kind != "choice" or g.value not in pt.options:
+                elif g.kind != "choice" or any(k not in pt.options for k in g.value.split(",")):
                     errors.append(f"{pt.part_id}: MC gold '{g.value}' not in options {sorted(pt.options)}")
             else:
                 if g.kind == "expression":
@@ -65,9 +89,7 @@ def validate(path: Path) -> dict:
                         errors.append(f"{pt.part_id}: expression gold does not parse: {g.value!r}")
                 elif g.kind == "number":
                     n_num += 1
-                    try:
-                        float(str(g.value).replace(",", "."))
-                    except (TypeError, ValueError):
+                    if numeric_value(g.value) is None:
                         errors.append(f"{pt.part_id}: number gold not numeric: {g.value!r}")
                 elif g.kind in ("equation", "system"):
                     n_eq += 1
@@ -79,8 +101,15 @@ def validate(path: Path) -> dict:
                 warnings.append(f"{pt.part_id}: single rubric step for {pt.points} points (no step marks?)")
             if len(pt.reference_solution.strip()) < 10:
                 warnings.append(f"{pt.part_id}: very short reference solution")
-    if abs(total - ex.total_points) > EPS:
-        errors.append(f"problems sum {total} != total_points {ex.total_points}")
+    if ex.selection_rule:
+        if total + EPS < ex.total_points:
+            errors.append(f"problems sum {total} < total_points {ex.total_points} despite selection rule")
+    elif abs(total - ex.total_points) > EPS:
+        errors.append(f"problems sum {total} != total_points {ex.total_points} (choice exam? set selection_rule)")
+    ids = [pt.part_id for pr in ex.problems for pt in pr.parts]
+    if len(ids) != len(set(ids)):
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        errors.append(f"duplicate part_ids: {dup}")
     rep = {"file": str(path.relative_to(ROOT)), "exam_id": ex.exam_id, "ok": not errors,
            "counts": {"problems": len(ex.problems), "parts": n_parts, "mc": n_mc, "expression": n_expr,
                       "number": n_num, "equation_or_system": n_eq, "qualitative": n_none,

@@ -76,6 +76,50 @@ usage), `validation.json`.
   (3–5 min per problem). `STRUCTURE_CHAIN` now starts with Qwen 3.5.
 - Both exams: ~10–20 min wall clock each, dominated by the 15 req/min limit and Qwen speed.
 
+## Batch run 1 (night of 2026-10-17/18): 30 exams, Physik I–III, 2018–2026 — 3/30 OK
+`src/batch_transcribe.py` selects the most recent written exams with official solution,
+runs each exam in a subprocess, skips validated ones, logs to `data/items/batch_log.jsonl`.
+Failures and fixes:
+- **17 exams: problem splitter.** Only Ensslin/Dissertori write "Aufgabe N:". Grange:
+  "# 2 Planetenformation (9 Punkte)"; Wallny/Kirch: "# 1 Multiple-Choice (9 Punkte)"; Chu
+  (English Physik III): "**O2 Littrow laser**", "**S1 ...**". Replaced the regex by a
+  **model-generated table of contents** (verbatim heading lines, cut by string search,
+  cached as `toc_exam.json` / `toc_solution.json`; regex fallback). Verified on Grange HS20.
+- **8 exams: endpoint errors** (connection errors, timeouts, one 500) exhausting 6 retries,
+  all in one night window. Page cache makes reruns cheap. Vision call timeout now 240 s.
+- Keller Physik III HS19 passed unchanged (42 parts, 0 errors).
+
+Structuring model speed (one 11-point problem, ~4.4k input tokens, valid output):
+| model | time | notes |
+|---|---|---|
+| gpt-oss-120b (reasoning_effort low) | 25 s | valid first attempt → **primary** |
+| GLM 5.3 (thinking off) | ~10–60 s | fast, but elides long text / wraps JSON |
+| Qwen 3.5 397B (thinking off) | 5–10 min | reliable but too slow; last resort |
+`STRUCTURE_CHAIN` = gpt-oss-120b → GLM 5.3 → Qwen 3.5.
+
+## Batch run 2 (2026-10-18): 31/31 exams validated — dataset v0
+After the splitter and model-chain fixes, plus three schema generalisations found on the
+Physik III exams (Chu/Johnson/Keller):
+- **choice exams**: "answer exactly two questions per section" → `selection_rule` field;
+  the validator then requires problems sum ≥ `total_points` instead of equality.
+- **sectioned numbering** (O1/S1/Q1, "Problem 1" twice): TOC ids must be unique (validator
+  with retry), `problem_id` is taken from the TOC, duplicate part ids get the problem prefix.
+- **MC variants**: roman-numeral option keys (i–iv), multi-select ("i,iv"); option keys and
+  gold letters normalised to upper case; numeric gold answers may be LaTeX (`1.5\times10^6`, `1/4`).
+
+| | exams | parts | MC | expression | number | equation/system | qualitative |
+|---|---|---|---|---|---|---|---|
+| Physik I | 10 | | | | | | |
+| Physik II | 12 | | | | | | |
+| Physik III | 9 | | | | | | |
+| **total** | **31** | **1163** | 311 | 428 | 88 | 211 | 125 |
+
+So 827 of 1163 items (71 %) have an exact-match target (MC, expression, number); 211 are
+equations/systems (symbolic check possible with care); 125 are judge-only.
+Typical cost per exam once pages are cached: 1.5–6 min (gpt-oss-120b structuring).
+Remaining known issue: vision transcription slips in formulas (see above) are not caught
+when they keep point sums consistent; a two-model consistency check is still open.
+
 ## Next steps
 - Run on a second exam from another professor/era (e.g. Dissertori 2007, `60x4y4xe`) to
   see how general the heading/point-mark conventions are.
