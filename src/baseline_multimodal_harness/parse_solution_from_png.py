@@ -25,6 +25,9 @@ if not __package__:
 
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, exam_pages, main as run_png_harness
 
+from baseline_multimodal_harness.mc_policy import schema_for_exam
+from baseline_multimodal_harness.scoring_rules import is_binary_one_point
+
 SOLUTION_SCHEMA = deepcopy(ANSWER_SCHEMA)
 SOLUTION_SCHEMA["properties"]["grading_notes"] = {"type": "string"}
 _entry = SOLUTION_SCHEMA["properties"]["answers"]["items"]
@@ -102,7 +105,10 @@ Return one JSON object with an "answers" array, in exam order. Each entry has:
   allocation; do not invent, redistribute, or infer points for unmarked steps.
   If an explicit scoring criterion has no readable allocation, use null for
   its points and explain in grading_notes. If no partial-credit breakdown is
-  supplied, use an empty array and explain that it is not supplied. For
+  supplied, use an empty array and explain that it is not supplied. Exception:
+  for a one-point item with no printed partial-credit rules or ambiguity, use
+  an empty array and empty grading_notes; the benchmark scores it 0 or 1.
+  Preserve any explicit fractional-credit rules even for one-point items. For
   multiple choice, always use an empty array.
 - "grading_notes": a string recording missing/ambiguous allocations, official
   alternative-credit rules, caps, or inconsistencies; otherwise "". Do not
@@ -130,8 +136,8 @@ Return valid JSON only, without Markdown fences or commentary.
 """
 
 
-def validate_solutions(value: dict) -> None:
-    Draft202012Validator(SOLUTION_SCHEMA).validate(value)
+def validate_solutions(value: dict, *, exam_id: str = "") -> None:
+    Draft202012Validator(schema_for_exam(SOLUTION_SCHEMA, exam_id)).validate(value)
     ids = [a["question_id"].strip() for a in value["answers"]]
     if any(not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError("Question IDs must be nonempty and unique")
@@ -144,7 +150,7 @@ def validate_solutions(value: dict) -> None:
         if any(not step["description"].strip() for step in steps):
             raise ValueError("Partial-credit descriptions must not be blank")
         missing = (answer["question"] is None or answer["max_points"] is None or
-                   (answer["type"] == "free_response" and not steps) or
+                   (answer["type"] == "free_response" and not steps and not is_binary_one_point(answer)) or
                    any(step["points"] is None for step in steps))
         mismatch = False
         if steps and answer["max_points"] is not None and all(s["points"] is not None for s in steps):

@@ -21,6 +21,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swissai import ROOT
+from baseline_multimodal_harness.mc_policy import exam_from_path
 from baseline_multimodal_harness.baseline_png_harness import validate_answers, write_json
 from baseline_multimodal_harness.parse_solution_from_png import validate_solutions
 from baseline_multimodal_harness.eval_helpers.check_mc import compare, latest, load, solution_for_exam, answer_for_exam
@@ -47,7 +48,7 @@ def main() -> int:
     p.add_argument("--answer-model", default="GLM-5.3-Flash", help="Input folder suffix, not the judge model")
     p.add_argument("--answers", type=Path)
     p.add_argument("--solutions", type=Path)
-    p.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="max")
+    p.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="low")
     p.add_argument("--questions", nargs="+", help="Evaluate only these free-response IDs (MC subtotal remains separate)")
     p.add_argument("--max-tokens", type=int, default=65536, help="Per-question output budget including reasoning")
     p.add_argument("--timeout", type=float, default=180)
@@ -63,15 +64,15 @@ def main() -> int:
     solutions, solution_hash = load(solution_path)
     if any("question" not in s for s in solutions.values()):
         raise ValueError("Solution JSON lacks question text; regenerate it with the updated parse_solution_from_png.py")
-    validate_answers({"answers": list(answers.values())})
-    validate_solutions({"answers": list(solutions.values())})
+    validate_answers({"answers": list(answers.values())}, exam_id=exam_from_path(solution_path))
+    validate_solutions({"answers": list(solutions.values())}, exam_id=exam_from_path(solution_path))
     for reference in solutions.values():
         number(reference["max_points"])  # An unknown maximum cannot yield a reliable denominator.
     extras = sorted(set(answers) - set(solutions))
     if extras:
-        raise ValueError(f"Candidate IDs absent from reference: {extras}")
+        print(f"Ignoring candidate IDs absent from reference: {extras}", flush=True)
     has_mc = any(s["type"] == "multiple_choice" for s in solutions.values())
-    mc = compare(answers, solutions) if has_mc else {
+    mc = compare(answers, solutions, exam_id=exam_from_path(solution_path)) if has_mc else {
         "awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0}
     free_refs = [s for s in solutions.values() if s["type"] == "free_response"]
     if args.questions:
@@ -139,7 +140,7 @@ def main() -> int:
     return 0
 
 
-def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, reasoning_effort: str = "high",
+def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, reasoning_effort: str = "low",
                max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 1800) -> dict:
     """Grade a complete exam; reuse only identical per-question grading checkpoints."""
     from baseline_multimodal_harness.eval_helpers.evaluate_free_response import PROMPT as JUDGE_PROMPT, GRADE_SCHEMA
@@ -147,13 +148,14 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, reasoning_e
 
     answers, answer_hash = load(answer_path)
     solutions, solution_hash = load(solution_path)
-    validate_answers({"answers": list(answers.values())})
-    validate_solutions({"answers": list(solutions.values())})
+    validate_answers({"answers": list(answers.values())}, exam_id=exam_from_path(solution_path))
+    validate_solutions({"answers": list(solutions.values())}, exam_id=exam_from_path(solution_path))
     maximum = sum((number(s["max_points"]) for s in solutions.values()), Decimal(0))
     if maximum <= 0:
         raise ValueError("An exam needs positive maximum points to compute its percentage")
-    if set(answers) - set(solutions):
-        raise ValueError("Candidate IDs are absent from the reference")
+    extras = sorted(set(answers) - set(solutions))
+    if extras:
+        print(f"Ignoring candidate IDs absent from reference: {extras}", flush=True)
     refs = [s for s in solutions.values() if s["type"] == "free_response"]
     requests = [build_request(answers, [s], max_tokens, reasoning_effort) for s in refs]
     fingerprint = {"answers_sha256": answer_hash, "solutions_sha256": solution_hash,
@@ -168,14 +170,14 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, reasoning_e
         out.mkdir(parents=True, exist_ok=True)
         save_json(input_file, {"fingerprint": fingerprint, "answers_path": str(answer_path.resolve()),
                                "solutions_path": str(solution_path.resolve())})
-    mc = compare(answers, solutions) if any(s["type"] == "multiple_choice" for s in solutions.values()) else {
+    mc = compare(answers, solutions, exam_id=exam_from_path(solution_path)) if any(s["type"] == "multiple_choice" for s in solutions.values()) else {
         "awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0}
     save_json(out / "mc_check.json", mc)
     free = evaluate_questions(requests, out, refs, answers, mc, timeout, max_seconds)
     report = summarize(mc, free)
     if number(report["total_max_points"]) != maximum:
         raise ValueError("Graded maximum differs from official maximum")
-    report.update(scope="full_exam", percentage=float(number(report["total_awarded_points"]) / maximum * 100),
+    report.update(ignored_candidate_ids=extras, scope="full_exam", percentage=float(number(report["total_awarded_points"]) / maximum * 100),
                   full_exam_max_points=float(maximum), judge_model=MODEL, reasoning_effort=reasoning_effort)
     save_json(out / "evaluation.json", report)
     print(f"Exam grade: {report['score']} points ({report['percentage']:.2f}%)", flush=True)
@@ -210,7 +212,24 @@ def evaluate_questions(requests: list[dict], out: Path, references: list[dict],
             attempt = question_out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
             attempt.mkdir(exist_ok=False)
             print(f"{label}: evaluating", flush=True)
-            result = evaluate(request, attempt, [reference], answers, timeout, max_seconds)
+            candidate = answers.get(reference['question_id'])
+            if candidate is None or not str(candidate.get('answer', '')).strip():
+                from baseline_multimodal_harness.eval_helpers.evaluate_free_response import apply_reference_review_flags
+                result = {'grades': [{
+                    'question_id': reference['question_id'], 'max_points': reference['max_points'],
+                    'awarded_points': 0, 'explanation': 'No matching candidate answer; scored zero locally.',
+                    'partial_credit': [dict(step_index=i, awarded_points=0 if step['points'] is not None else None,
+                                           explanation='No matching candidate answer.')
+                                       for i, step in enumerate(reference['partial_credit'])],
+                    'human_review_reason': '',
+                }]}
+                apply_reference_review_flags(result, [reference])
+                validate_grades(result, [reference], answers)
+                write_json(attempt / 'free_response_grades.json', result)
+                write_json(attempt / 'free_response_provenance.json',
+                           {'status': 'completed', 'mode': 'local_missing_answer_zero', 'api_called': False})
+            else:
+                result = evaluate(request, attempt, [reference], answers, timeout, max_seconds)
             write_json(grade_file, result)
         grade = result["grades"][0]
         grades.append(grade)

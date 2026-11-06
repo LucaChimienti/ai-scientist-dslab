@@ -29,7 +29,7 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
     for value in ids:
         path = common.prepared_path(root, value)
         data = json.loads(path.read_text(encoding="utf-8"))
-        common.validate_prepared(data)
+        common.validate_prepared(data, exam_id=value)
         provenance_path = path.with_name("provenance.json")
         provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
         if provenance.get("status") != "completed" or provenance.get("answers_sha256") != common.digest(path):
@@ -50,7 +50,9 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
     return snapshots
 
 
-JUDGE_DEFAULTS = {"reasoning_effort": "high", "max_tokens": 65536, "timeout": 180, "max_seconds": 1800}
+from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
+
+JUDGE_DEFAULTS = {"reasoning_effort": "low", "max_tokens": 65536, "timeout": 180, "max_seconds": 1800}
 
 
 def update_score(summary: dict) -> None:
@@ -73,7 +75,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
     snapshots = preflight(root, ids)
-    fingerprint = {"mode": "scored_multimodal_batch_v2", "model": model,
+    fingerprint = {"mode": "scored_multimodal_batch_v2", "model": model, "recovery_policy": RECOVERY_POLICY,
                    "settings": settings.record(model), "manifest_ids": ids,
                    "prompt_sha256": common.object_hash(PROMPT),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,
@@ -112,17 +114,24 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 raise ValueError(f"Inputs changed after preflight: {value}")
             if entry.get("answers_path"):
                 result = Path(entry["answers_path"])
-                validate_answers(json.loads(result.read_text(encoding="utf-8")))
+                validate_answers(json.loads(result.read_text(encoding="utf-8")), exam_id=value)
                 provenance = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
                 if common.digest(result) != entry["answers_sha256"] or provenance["status"] != "completed":
                     raise ValueError("Saved answer hash/status mismatch")
                 print("  Reusing validated answers", flush=True)
             else:
-                attempt = exam_runs(root, model, value) / common.run_id()
-                entry["attempts"].append(str(attempt.resolve()))
-                entry["status"] = "answering"
-                common.save_json(out / "summary.json", summary)
-                result = run_pngs(folder, exam_pages(folder), attempt, model=model, settings=settings)
+                def record_attempt(attempt):
+                    entry['attempts'].append(str(attempt.resolve()))
+                    entry['status'] = 'answering'
+                    common.save_json(out / 'summary.json', summary)
+                result = run_with_recovery(
+                    lambda attempt, prompt: run_pngs(folder, exam_pages(folder), attempt,
+                                                     model=model, settings=settings, prompt=prompt),
+                    lambda: exam_runs(root, model, value) / common.run_id(),
+                    references=json.loads(Path(snapshot['solution_path']).read_text(encoding='utf-8'))['answers'],
+                    record_attempt=record_attempt,
+                    read_json=lambda path: json.loads(path.read_text(encoding='utf-8')),
+                    write_json=common.save_json, base_prompt=PROMPT)
                 entry.update(answers_path=str(result.resolve()), answers_sha256=common.digest(result))
             if preflight(root, [value])[0] != snapshot:
                 raise ValueError("Inputs changed during inference")
@@ -178,7 +187,7 @@ def main() -> int:
     parser.add_argument("--list-models", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default="high")
+    parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default="low")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
     parser.add_argument("--judge-max-seconds", type=float, default=1800)

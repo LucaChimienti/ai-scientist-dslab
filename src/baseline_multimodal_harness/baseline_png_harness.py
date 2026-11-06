@@ -25,8 +25,11 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swissai import ROOT, client, image_part
+from baseline_multimodal_harness.recovery import parse_json_response
 from baseline_multimodal_harness.models import Settings, add_generation_args, settings_from_args
 from baseline_multimodal_harness.output_paths import exam_runs, exam_id_from_folder
+
+from baseline_multimodal_harness.mc_policy import exam_from_path, schema_for_exam, MULTI_SELECT_EXAM
 
 DEFAULT_MODEL = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
 DEFAULT_EXAM = ROOT / "data/items/PhysikI/wq2npp8i"
@@ -87,8 +90,8 @@ def exam_pages(exam_dir: Path, prefix: str = "exam") -> list[Path]:
     return pages
 
 
-def validate_answers(value: dict) -> None:
-    Draft202012Validator(ANSWER_SCHEMA).validate(value)
+def validate_answers(value: dict, *, exam_id: str = "") -> None:
+    Draft202012Validator(schema_for_exam(ANSWER_SCHEMA, exam_id)).validate(value)
     ids = [a["question_id"].strip() for a in value["answers"]]
     if any(not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError("Question IDs must be nonempty and unique")
@@ -96,11 +99,38 @@ def validate_answers(value: dict) -> None:
         raise ValueError("Answers must not be blank")
 
 
+def split_answer_content(text: str, model: str) -> tuple[str, str]:
+    """Separate Apertus inline reasoning; leave response.txt byte-for-byte intact."""
+    answer = text.strip()
+    thought = ""
+    if "/swiss-ai/Apertus-v1.5-" in model and answer.startswith("<|inner_prefix|>"):
+        thought, separator, answer = answer[len("<|inner_prefix|>"):].partition("<|inner_suffix|>")
+        if not separator:
+            raise ValueError("Apertus response ended before its reasoning closing marker")
+        answer = answer.strip()
+    if answer.startswith("```json\n") or answer.startswith("```\n"):
+        _, _, body = answer.partition("\n")
+        if body.rstrip().endswith("```"):
+            answer = body.rstrip()[:-3].strip()
+    return answer, thought
+
+
+def use_json_response_format(model: str, settings: Settings) -> bool:
+    # These deployments expose inline reasoning. JSON grammar suppresses the
+    # reasoning markers and therefore defeats an explicit thinking request.
+    return not ("/swiss-ai/Apertus-v1.5-" in model and (
+        settings.thinking == "on" or (settings.thinking == "auto" and model.endswith("-thinking"))))
+
+
 def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
              prompt: str = PROMPT, settings: Settings = Settings(),
              page_prefix: str = "exam", answer_schema: dict = ANSWER_SCHEMA,
              validator=validate_answers, page_labels: list[str] | None = None) -> Path:
     """One streaming request; preserve every attempt, raise on failure. No CLI state."""
+    identity = exam_from_path(exam_dir)
+    answer_schema = schema_for_exam(answer_schema, identity)
+    if identity == MULTI_SELECT_EXAM:
+        prompt += "\nExam-specific MC exception: multiple options may be correct. Return ALL selected option letters as a comma-separated lowercase string, e.g. a,b. This overrides any single-letter instruction above. Select the complete set; no partial credit."
     settings.request_options(model)  # Validate before writing output.
     if not pages:
         raise ValueError("No page images supplied")
@@ -117,12 +147,13 @@ def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
         content.extend([{"type": "text", "text": label}, image_part(blob)])
     request = dict(model=model, messages=[{"role": "user", "content": content}],
                    **settings.request_options(model),
-                   response_format={"type": "json_object"},
                    stream=True, stream_options={"include_usage": True})
+    if use_json_response_format(model, settings):
+        request["response_format"] = {"type": "json_object"}
     # Record exact text/settings and hashed image references without duplicating base64 PNGs.
     write_json(out / "request.json", {
         "model": model, "prompt": prompt, "images": inputs,
-        "settings": settings.record(model), "response_format": request["response_format"],
+        "settings": settings.record(model), "response_format": request.get("response_format"),
         "timeout_seconds": settings.timeout, "max_seconds": settings.max_seconds,
     })
     write_json(out / "answer_schema.json", answer_schema)
@@ -166,14 +197,26 @@ def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
         metadata["finish_reason"] = finish_reason
         if finish_reason != "stop":
             raise ValueError(f"Incomplete response: finish_reason={finish_reason!r}; raw output preserved")
-        answers = json.loads((out / "response.txt").read_text(encoding="utf-8"))
-        validator(answers)
+        answer_text, inline_reasoning = split_answer_content(
+            (out / "response.txt").read_text(encoding="utf-8"), model)
+        if inline_reasoning:
+            with (out / "reasoning.txt").open("a", encoding="utf-8") as reasoning:
+                reasoning.write(inline_reasoning)
+        answers, repair = parse_json_response(answer_text)
+        metadata['json_repair'] = repair
+        metadata['reasoning_characters'] = len((out / 'reasoning.txt').read_text(encoding='utf-8'))
+        if settings.thinking == 'on' and not metadata['reasoning_characters']:
+            metadata['thinking_warning'] = 'Thinking was requested but no reasoning was observed; endpoint behavior is unverified.'
+        if repair['invalid_escape_repairs']:
+            write_json(out / 'json_repair.json', repair)
+        validator(answers, exam_id=identity)
         write_json(out / "answers.json", answers)
         metadata.update(status="completed", answer_count=len(answers["answers"]))
         print(f"Saved {len(answers['answers'])} answers: {out / 'answers.json'}", flush=True)
     except (Exception, KeyboardInterrupt) as exc:
         metadata.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
-                        error_type=type(exc).__name__, finish_reason=finish_reason)
+                        error_type=type(exc).__name__, finish_reason=finish_reason,
+                        http_status=getattr(exc, "status_code", None))
         # Do not serialize exception messages, which may include request data or credentials.
         print(f"Run {metadata['status']}: {type(exc).__name__}. Partial output preserved in {out}", file=sys.stderr)
         raise

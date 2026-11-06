@@ -1,4 +1,4 @@
-"""Grade only free-response JSON entries with GLM 5.3, max reasoning."""
+"""Grade only free-response JSON entries with GLM 5.3, low reasoning."""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -10,6 +10,8 @@ from jsonschema import Draft202012Validator
 
 from swissai import client
 from baseline_multimodal_harness.baseline_png_harness import write_json
+
+from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 
 MODEL = "CSCS-Inference/zai-org/GLM-5.3"
 PROMPT = """Grade the single supplied free-response physics answer against its official
@@ -45,8 +47,16 @@ awarded_points (number, or null ONLY when that official step has null points),
 explanation (string). Include each official step once. If all steps have known
 points and sum to the question maximum, their awarded points must sum to the
 question awarded_points. Never exceed any step's or question's available points.
-If the reference has no breakdown, grade holistically up to max_points and flag
-this in human_review_reason. Also flag ambiguous, incomplete, or inconsistent
+When no partial-credit grading is provided, use all-or-nothing evaluation:
+award exactly max_points if the answer satisfies all required elements, or 0
+otherwise. Do not invent intermediate marks, including for questions worth more
+than one point. Empty grading_notes do not authorize inferred partial credit.
+A note merely stating that no breakdown is supplied also means all-or-nothing.
+Explicit official partial_credit steps or explicit partial-credit rules in
+grading_notes take precedence, even when grading_notes is otherwise empty or the
+partial_credit array is empty. Preserve those stated fractional-credit rules.
+Do not flag review solely because an otherwise clear all-or-nothing question
+has no partial-credit breakdown. Still flag ambiguous, incomplete, or inconsistent
 rubrics, unknown step points, and nonempty official grading_notes. Do not invent
 missing official allocations. When the rubric cannot support a confident grade,
 provide a provisional question score and clearly explain the uncertainty.
@@ -114,13 +124,15 @@ def validate_grades(value: dict, solutions: list[dict], answers: dict[str, dict]
         consistent = bool(steps) and known and sum((number(s["points"]) for s in steps), Decimal(0)) == maximum
         if consistent and sum((number(s["awarded_points"]) for s in grade["partial_credit"]), Decimal(0)) != awarded:
             raise ValueError("Step awards must sum to the question award")
-        needs_review = not consistent or bool(reference.get("grading_notes", "").strip())
+        if is_all_or_nothing(reference) and awarded not in {Decimal(0), maximum}:
+            raise ValueError("Items without partial-credit rules must receive 0 or max_points")
+        needs_review = (not consistent and not is_all_or_nothing(reference)) or bool(reference.get("grading_notes", "").strip())
         if needs_review and not grade["human_review_reason"].strip():
             raise ValueError("Ambiguous/incomplete reference allocations need a human-review reason")
 
 
 def build_request(answers: dict[str, dict], solutions: list[dict], max_tokens: int,
-                  reasoning_effort: str = "max") -> dict:
+                  reasoning_effort: str = "low") -> dict:
     if reasoning_effort not in {"low", "high", "max"}:
         raise ValueError("Reasoning effort must be low, high, or max")
     if len(solutions) != 1:
@@ -158,7 +170,7 @@ def apply_reference_review_flags(value: dict, solutions: list[dict]) -> list[str
         if consistent:
             consistent = sum((number(s["points"]) for s in steps), Decimal(0)) == number(reference["max_points"])
         note = reference.get("grading_notes", "").strip()
-        if not consistent or note:
+        if (not consistent and not is_all_or_nothing(reference)) or note:
             grade["human_review_reason"] = "Harness flag: " + (note or "Official partial-credit breakdown is absent or inconsistent.")
             added.append(grade["question_id"])
     return added

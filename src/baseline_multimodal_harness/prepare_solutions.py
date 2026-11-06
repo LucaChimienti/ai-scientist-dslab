@@ -28,7 +28,7 @@ def cached_preparation(root: Path, value: str, key: str, renders: dict) -> bool:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         metadata = json.loads(path.with_name("provenance.json").read_text(encoding="utf-8"))
-        common.validate_prepared(data)
+        common.validate_prepared(data, exam_id=value)
         return (metadata["preparation_key"] == key and metadata["renders"] == renders
                 and metadata["answers_sha256"] == common.digest(path))
     except (OSError, ValueError, KeyError, TypeError, ValidationError):
@@ -89,7 +89,7 @@ def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = DEFAULT_MOD
                        for k in paths):
                     raise ValueError("PDFs or rendered pages changed during preparation")
                 data = json.loads(result.read_text(encoding="utf-8"))
-                common.validate_prepared(data)
+                common.validate_prepared(data, exam_id=value)
                 metadata = {"exam_id": value, "status": "completed", "preparation_key": key,
                             "sources": sources, "renders": renders, "model": model,
                             "settings": settings.record(model), "run_path": str(attempt.resolve())}

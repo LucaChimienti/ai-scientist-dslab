@@ -73,28 +73,39 @@ def load(path: Path) -> tuple[dict[str, dict], str]:
     return entries, hashlib.sha256(raw).hexdigest()
 
 
-def choice(value) -> str | None:
+from baseline_multimodal_harness.mc_policy import exam_from_path, MULTI_SELECT_EXAM
+
+
+def choice(value, *, multiple: bool = False) -> str | None:
     if not isinstance(value, str):
         return None
     letter = value.strip().lower()
+    if multiple:
+        if not re.fullmatch(r"[a-z](\s*,\s*[a-z])*", letter):
+            return None
+        options = [v.strip() for v in letter.split(',')]
+        if len(set(options)) != len(options):
+            return None
+        return ','.join(sorted(options))
     return letter if re.fullmatch("[a-z]", letter) else None
 
 
-def compare(answers: dict[str, dict], solutions: dict[str, dict]) -> dict:
+def compare(answers: dict[str, dict], solutions: dict[str, dict], *, exam_id: str = "") -> dict:
+    multiple = exam_id == MULTI_SELECT_EXAM
     rows = []
     earned = maximum = Decimal(0)
     for key, official in solutions.items():
         if official["type"] != "multiple_choice":
             continue
-        gold = choice(official["answer"])
+        gold = choice(official["answer"], multiple=multiple)
         points = official.get("max_points")
         if gold is None or isinstance(points, bool) or not isinstance(points, (int, float)):
-            raise ValueError(f"{key}: official MC answer needs one letter and numeric max_points")
+            raise ValueError(f"{key}: official MC answer needs valid option letters and numeric max_points")
         points = Decimal(str(points))
         if not points.is_finite() or points < 0:
             raise ValueError(f"{key}: invalid max_points")
         candidate = answers.get(key)
-        selected = choice(candidate.get("answer")) if candidate else None
+        selected = choice(candidate.get("answer"), multiple=multiple) if candidate else None
         if candidate is None:
             status = "missing"
         elif candidate.get("type") != "multiple_choice" or selected is None:
@@ -127,7 +138,7 @@ def main() -> int:
     solution_path = (args.solutions or solution_for_exam(args.exam_dir, args.model)).resolve()
     answers, answer_hash = load(answer_path)
     solutions, solution_hash = load(solution_path)
-    report = compare(answers, solutions)
+    report = compare(answers, solutions, exam_id=exam_from_path(solution_path))
     report.update(checked_utc=datetime.now(timezone.utc).isoformat(),
                   answers_path=str(answer_path), answers_sha256=answer_hash,
                   solutions_path=str(solution_path), solutions_sha256=solution_hash)

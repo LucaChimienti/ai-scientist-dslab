@@ -145,8 +145,8 @@ def render_pdf(path: Path, folder: Path, prefix: str, dpi: int = 130) -> dict:
     return record
 
 
-def validate_prepared(value: dict) -> None:
-    validate_solutions(value)
+def validate_prepared(value: dict, *, exam_id: str = "") -> None:
+    validate_solutions(value, exam_id=exam_id)
     for entry in value["answers"]:
         if not isinstance(entry["question"], str) or not entry["question"].strip() or entry["max_points"] is None:
             raise ValueError(f"{entry['question_id']}: question text and known maximum points are required for benchmarking")
