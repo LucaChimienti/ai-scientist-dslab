@@ -17,10 +17,13 @@ LABELS = {  # run name -> display name
     "gemma-4-31B-it": "Gemma 4 31B",
     "Qwen3.8-27B__think-off": "Qwen 3.8 27B (no thinking)",
     "gpt-oss-120b__effort-low": "gpt-oss-120b (low)",
+    "gpt-oss-120b__effort-high": "gpt-oss-120b (high)",
     "GLM-5.3-Flash__effort-high": "GLM 5.3 Flash (high)",
     "GLM-5.2__effort-high": "GLM 5.2 (high)",
     "GLM-5.3__effort-high": "GLM 5.3 (high)",
     "Kimi-K2.7-Code": "Kimi K2.7",
+    "NVIDIA-Nemotron-3-Super-120B-A12B-BF16__think-off": "Nemotron 3 Super (no thinking)",
+    "DeepSeek-V4.1-Flash": "DeepSeek V4.1 Flash",
     "Apertus-v1.5-70B": "Apertus 1.5 70B",
 }
 COURSES = [("PhysikI", "Physik I"), ("PhysikII", "Physik II"), ("PhysikIII", "Physik III")]
