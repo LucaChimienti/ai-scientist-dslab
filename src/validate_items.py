@@ -4,6 +4,7 @@ Hard checks (fail): part points sum to problem points; problem points sum to tot
 points sum to part points; MC parts have options and a gold letter among them; expression
 gold answers parse with math-verify; number gold answers are numeric.
 Soft checks (warn): parts without rubric step marks, empty questions, missing figure refs.
+--require-source (dataset v1): every rubric step is labelled given|generated, MC steps given.
 
 Usage: python src/validate_items.py data/items/PhysikI/wq2npp8i/items.json [...]
        python src/validate_items.py --all
@@ -51,13 +52,8 @@ def numeric_value(value) -> float | None:
     return None
 
 
-def validate(path: Path) -> dict:
-    path = path.resolve()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    ex = ExamItems.model_validate(data)
-    normalised = ex.model_dump_json(indent=1)
-    if json.loads(normalised) != data:  # schema validators normalised something (e.g. MC letter case)
-        path.write_text(normalised, encoding="utf-8")
+def check(ex: ExamItems, require_source: bool = False) -> dict:
+    """All hard and soft checks on one parsed exam; no file IO (used by validate() and build_dataset.py)."""
     errors, warnings = [], []
     n_parts = n_mc = n_expr = n_num = n_eq = n_none = 0
     total = 0.0
@@ -75,6 +71,12 @@ def validate(path: Path) -> dict:
                 errors.append(f"{pt.part_id}: empty question")
             if not pt.rubric:
                 errors.append(f"{pt.part_id}: no rubric steps")
+            if require_source:
+                bad = [st.step_id for st in pt.rubric if st.source not in ("given", "generated")]
+                if bad:
+                    errors.append(f"{pt.part_id}: rubric steps without source label: {bad}")
+                if pt.type == "multiple_choice" and any(st.source != "given" for st in pt.rubric):
+                    errors.append(f"{pt.part_id}: MC rubric step not labelled given")
             g = pt.gold_answer
             if pt.type == "multiple_choice":
                 n_mc += 1
@@ -104,17 +106,34 @@ def validate(path: Path) -> dict:
     if ex.selection_rule:
         if total + EPS < ex.total_points:
             errors.append(f"problems sum {total} < total_points {ex.total_points} despite selection rule")
+        pts = [pr.points for pr in ex.problems]
+        half = len(pts) // 2
+        if total >= 2 * ex.total_points - EPS and len(pts) % 2 == 0 and pts[:half] == pts[half:]:
+            errors.append(f"problems sum {total} >= 2 x total_points and the second half of the problems repeats the "
+                          f"first: the exam was probably transcribed twice (two language versions)")
+        elif total >= 2 * ex.total_points - EPS:
+            warnings.append(f"problems sum {total} >= 2 x total_points {ex.total_points}: check for duplicated problems")
     elif abs(total - ex.total_points) > EPS:
         errors.append(f"problems sum {total} != total_points {ex.total_points} (choice exam? set selection_rule)")
     ids = [pt.part_id for pr in ex.problems for pt in pr.parts]
     if len(ids) != len(set(ids)):
         dup = sorted({i for i in ids if ids.count(i) > 1})
         errors.append(f"duplicate part_ids: {dup}")
-    rep = {"file": str(path.relative_to(ROOT)), "exam_id": ex.exam_id, "ok": not errors,
-           "counts": {"problems": len(ex.problems), "parts": n_parts, "mc": n_mc, "expression": n_expr,
-                      "number": n_num, "equation_or_system": n_eq, "qualitative": n_none,
-                      "total_points": ex.total_points},
-           "errors": errors, "warnings": warnings}
+    return {"exam_id": ex.exam_id, "ok": not errors,
+            "counts": {"problems": len(ex.problems), "parts": n_parts, "mc": n_mc, "expression": n_expr,
+                       "number": n_num, "equation_or_system": n_eq, "qualitative": n_none,
+                       "total_points": ex.total_points},
+            "errors": errors, "warnings": warnings}
+
+
+def validate(path: Path, require_source: bool = False) -> dict:
+    path = path.resolve()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    ex = ExamItems.model_validate(data)
+    normalised = ex.model_dump_json(indent=1)
+    if json.loads(normalised) != data:  # schema validators normalised something (e.g. MC letter case)
+        path.write_text(normalised, encoding="utf-8")
+    rep = {"file": str(path.relative_to(ROOT)), **check(ex, require_source), "require_source": require_source}
     (path.parent / "validation.json").write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")
     return rep
 
@@ -123,13 +142,14 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("files", nargs="*", type=Path)
     p.add_argument("--all", action="store_true")
+    p.add_argument("--require-source", action="store_true", help="dataset v1: rubric steps must be labelled given|generated")
     a = p.parse_args()
     files = list((ROOT / "data" / "items").glob("*/*/items.json")) if a.all else a.files
     if not files:
         p.error("give items.json paths or --all")
     bad = 0
     for f in files:
-        r = validate(f)
+        r = validate(f, a.require_source)
         c = r["counts"]
         print(f"{'OK  ' if r['ok'] else 'FAIL'} {r['exam_id']}: {c['problems']} problems, {c['parts']} parts "
               f"(mc {c['mc']}, expr {c['expression']}, num {c['number']}, eq/sys {c['equation_or_system']}, "

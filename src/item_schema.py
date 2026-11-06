@@ -63,6 +63,10 @@ class RubricStep(BaseModel):
     points: float
     kind: Literal["method", "result", "other"] = Field(
         description="method: setup/derivation step. result: the final answer/value. other: explanation, sketch, naming.")
+    source: Optional[Literal["given", "generated"]] = Field(
+        None, description="given: the step's points are printed next to it in the official solution (grading mark). "
+                          "generated: the official solution has no mark for this step; the points were split by the "
+                          "transcribing model. MC parts: given. (None only in dataset v0 items.)")
 
     @field_validator("description")
     @classmethod
@@ -103,6 +107,10 @@ class Part(BaseModel):
         if self.type == "multiple_choice" and self.options:
             # normalise option keys to upper-case letters ("a)", "(b)" -> "A", "B") so gold letters match
             self.options = {k.strip(" .()").upper(): v for k, v in self.options.items()}
+            g = self.gold_answer
+            if g.kind == "choice" and g.value and g.value not in self.options and \
+                    all(len(k) == 1 for k in self.options) and set(g.value) <= set(self.options):
+                g.value = ",".join(g.value)  # multi-select written without separators: "ABC" -> "A,B,C"
         return self
 
 

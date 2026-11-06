@@ -120,6 +120,16 @@ Typical cost per exam once pages are cached: 1.5–6 min (gpt-oss-120b structuri
 Remaining known issue: vision transcription slips in formulas (see above) are not caught
 when they keep point sums consistent; a two-model consistency check is still open.
 
+## Prompt t1.2 and dataset v1 (2026-10-24)
+Dataset v1 (`src/build_dataset.py`, `docs/dataset.md`) retranscribes all 120 exams with official
+solutions. Changes to this pipeline: rubric steps carry `source` (given/generated) with a
+deterministic guard (`step_marks`, `enforce_rubric_source`); unmarked parts get a model-generated step
+split instead of one result step; exam and solution problems are paired by title + points
+(`align_solutions`), which fixed ~55 v0 parts in 3 Physik II exams that had been structured against
+another problem's solution; the Gemma "wordS word" stutter is cleaned (`clean_transcript`); the TOC
+skips translated duplicates (bilingual Physik III exams), and the validator flags an exam transcribed
+twice. `--out-root` puts the work dir elsewhere (v1: `data/dataset/work/`).
+
 ## Next steps
 - Run on a second exam from another professor/era (e.g. Dissertori 2007, `60x4y4xe`) to
   see how general the heading/point-mark conventions are.
