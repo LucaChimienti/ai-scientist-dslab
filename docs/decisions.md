@@ -65,6 +65,44 @@ Format: date — decision / question — status.
   - Open: one Apertus-thinking run? closed reference model on questions only? which DeepSeek
     snapshot (`DeepSeek-V4.1-Flash` vs `-1017`)?
 
+- 2026-11-07 — **Shared scoring pipeline v1** (Luca + Joan; replaces the scoring part of benchmark
+  design v1 and grader g1.1). Code: `src/baseline_multimodal_harness/` on main.
+  - *References*: dataset v1 is published to Joan's harness by `prepare_from_dataset.py` (adapter
+    d1): **86 exams**. The 8 exams with a `selection_rule` are dropped for now (students answer only
+    a subset, so a percentage over all items would be wrong). Only rubric steps printed in the
+    official solution (`given`) are kept; the dataset's `generated` splits are not used.
+  - *Rubrics*: each judge derives the partial credit for parts without (complete) given steps
+    (Joan's per-judge derivation), so no judge grades against a split another model wrote.
+    gpt-oss-120b is no longer a judge. Derivation run 2026-11-07, 172 rubrics (86 exams × 2 judges):
+    per judge 84 derived + 2 with nothing to derive; one time-limit fallback each; invalid output
+    (step sums, IDs, order) is sent back with the validation error, at most 2 corrections:
+    GLM 5.3 needed 6, DeepSeek 0. Request time median / max: GLM 5.3 93 / 250 s, DeepSeek 166 / 338 s.
+  - *Judges*: GLM 5.3 (reasoning low) and DeepSeek V4.1 Flash 1017 (max) grade every item, MC
+    included. Exam score = mean of the two percentages; exams where they differ by > 10 points are
+    flagged. A judge may share a family with the graded model (GLM 5.3 Flash, DeepSeek): both judges
+    are reported separately and the report says so.
+  - *Granularity*: one judge request per problem, carrying only that problem's rubric entries (plus
+    the earlier ones they depend on) and the matching candidate answers; both judges in parallel,
+    up to 4 problems each. Rate-limit / 5xx errors are retried after 30, 60, 120, 240 s; invalid
+    grades get up to 2 corrections. Whole-exam requests remain available (`--judge-whole-exam`).
+  - *Answer format* (all harnesses, multimodal = Joan, text = Luca): one `answers.json` per exam;
+    MC answers are lowercase option labels as printed, comma-separated for several options, scored
+    only with the exact official set (any exam). The local exact MC check is a diagnostic only.
+    Later: exact-match MC score in parallel to check the judges, and judge validation.
+  - *Frozen inputs*: references, both rubrics and page renders are zipped by `export_benchmark.py`
+    (`data/benchmark_export.zip`, 86 exams) and shared privately with Joan; transcription and
+    derivation are not rerun.
+  - *Pilot* (5 exams, GLM 5.3 Flash on page images): 4 of 5 exams scored end to end (mean of judges
+    94.4 / 91.1 / 99.2 / 91.4 %; judges differ by 0–6.3 points, none flagged). 33 problem requests
+    per judge: median / max GLM 5.3 13 / 57 s, DeepSeek 34 / 496 s. Before the retry fix, 13 requests
+    hit HTTP 429 and 5 GLM grades had a stray field; after it, one correction and no failures.
+    PhysikI/f93frali (16 pages) was not answered: GLM 5.3 Flash at high reasoning exceeded the
+    880 s request limit on all attempts (a harness setting, not the scoring).
+  - Findings: Gemma 4 31B (`CSCS-Inference`) returned empty or unrelated answers on page images
+    (re-probe before use). Page-image harnesses invent item IDs (`1.1a` for `1a`), so the local MC
+    check misses them while the judges match by content; harnesses that should be exact-match
+    checkable need the dataset IDs. Windows needs `LongPathsEnabled` (run paths > 260 characters).
+
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
   marks ("[0.5 Punkte]", "(1)"), so rubrics can be extracted from them. Verify on other
