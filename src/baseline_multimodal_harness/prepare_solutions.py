@@ -41,6 +41,15 @@ MODEL_DEFAULTS = {DEEPSEEK: dict(reasoning_effort="xhigh", max_tokens=200000, ma
                                  temperature=1.0, top_p=0.95)}  # only if --model DeepSeek is chosen explicitly
 
 
+def from_dataset(root: Path, value: str) -> bool:
+    """Published by prepare_from_dataset.py; transcription would replace the dataset reference."""
+    try:
+        provenance = json.loads(common.prepared_path(root, value).with_name("provenance.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return provenance.get("source") == "dataset" and provenance.get("status") == "completed"
+
+
 def flag_for_review(root: Path, value: str, entry: dict) -> None:
     """A failed or invalid transcription is never published; a person must inspect the attempt."""
     common.save_json(common.prepared_path(root, value).with_name("human_review.json"), {
@@ -77,6 +86,12 @@ def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = TRANSCRIPTI
             entry["sources"] = sources
             key = preparation_key(sources, model, settings, dpi)
             folder = root / "data/items" / value
+            if not force and from_dataset(root, value):
+                entry["status"] = "dataset"
+                print("  Reference published from the dataset release; not transcribed (--force overrides)", flush=True)
+                if not dry_run:
+                    common.append_manifest(manifest, value)
+                continue
             if dry_run:
                 entry.update(status="would_prepare", exam_pages=sources["exam"]["page_count"],
                              solution_pages=sources["solution"]["page_count"], output=str(common.prepared_path(root, value)))

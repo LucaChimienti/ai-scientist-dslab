@@ -1,18 +1,20 @@
-"""Exam-scoped multiple-select exception approved for PhysikIII/cv5arst3."""
-from copy import deepcopy
-from pathlib import Path
+"""Multiple-choice answer format: lowercase option labels as printed ("b", "iii"), comma-separated
+when several options are selected ("a,c"). A multi-select item scores only when the selected set
+equals the official set; the official answer itself decides whether an item is multi-select."""
+import re
 
-MULTI_SELECT_EXAM = 'PhysikIII/cv5arst3'
-
-
-def exam_from_path(path) -> str:
-    parts = Path(path).parts
-    return MULTI_SELECT_EXAM if any(parts[i:i+2] == ('PhysikIII', 'cv5arst3') for i in range(len(parts)-1)) else ''
+MC_ANSWER_PATTERN = r"^[a-z0-9]+(,[a-z0-9]+)*$"
 
 
-def schema_for_exam(schema: dict, exam_id: str) -> dict:
-    if exam_id != MULTI_SELECT_EXAM:
-        return schema
-    result = deepcopy(schema)
-    result['properties']['answers']['items']['allOf'][0]['then']['properties']['answer']['pattern'] = '^[a-z](,[a-z])*$'
-    return result
+def mc_labels(value) -> str | None:
+    """Canonical selection (sorted, comma-joined) or None if malformed or a label repeats."""
+    if not isinstance(value, str):
+        return None
+    labels = [v.strip() for v in value.strip().lower().split(",")]
+    if not all(re.fullmatch(r"[a-z0-9]+", v) for v in labels) or len(set(labels)) != len(labels):
+        return None
+    return ",".join(sorted(labels))
+
+
+def is_multi_select(reference: dict) -> bool:
+    return reference.get("type") == "multiple_choice" and "," in str(reference.get("answer", ""))

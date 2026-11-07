@@ -22,7 +22,6 @@ from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
 from baseline_multimodal_harness import rubrics
-from baseline_multimodal_harness.mc_policy import exam_from_path
 
 
 def preflight(root: Path, ids: list[str]) -> list[dict]:
@@ -49,7 +48,7 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
             if (rubric.parent / "human_review.json").exists():
                 raise ValueError(f"Rubric for {judge} is flagged for human review: {value}")
             try:
-                rubrics.load_rubric(rubric, path, exam_id=exam_from_path(path))
+                rubrics.load_rubric(rubric, path, exam_id=value)
             except OSError:
                 raise ValueError(f"Missing rubric for {judge}; run derive_rubrics.py: {value}") from None
             judged[judge] = {"rubric_path": str(rubric.resolve()), "rubric_sha256": common.digest(rubric)}
@@ -65,7 +64,7 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
 from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
 
 JUDGE_DEFAULTS = {"glm_reasoning_effort": JUDGE_EFFORT["glm"], "deepseek_reasoning_effort": JUDGE_EFFORT["deepseek"],
-                  "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": False}
+                  "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": True}
 
 
 def update_score(summary: dict) -> None:
@@ -217,8 +216,8 @@ def main() -> int:
                         help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
     parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
                         help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
-    parser.add_argument("--judge-split-by-problem", action="store_true",
-                        help="One judge request per problem instead of per exam (untested live)")
+    parser.add_argument("--judge-whole-exam", action="store_true",
+                        help="One judge request per exam instead of one per problem")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
     parser.add_argument("--judge-max-seconds", type=float, default=880)
@@ -233,7 +232,7 @@ def main() -> int:
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
-                                         "split": args.judge_split_by_problem,
+                                         "split": not args.judge_whole_exam,
                                          "max_tokens": args.judge_max_tokens, "timeout": args.judge_timeout,
                                          "max_seconds": args.judge_max_seconds})
     return int(result["status"] == "failed")

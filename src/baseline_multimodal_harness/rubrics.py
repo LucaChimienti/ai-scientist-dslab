@@ -15,7 +15,6 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from baseline_multimodal_harness.mc_policy import schema_for_exam
 from baseline_multimodal_harness.output_paths import model_slug
 from baseline_multimodal_harness.parse_solution_from_png import SOLUTION_SCHEMA, validate_solutions
 
@@ -168,7 +167,7 @@ def merge(transcription: dict, derived: dict) -> dict:
 
 def validate_rubric(rubric: dict, transcription: dict, *, exam_id: str = "") -> dict:
     """Official content unchanged; derived steps positive, on the increment grid, summing to the maximum."""
-    Draft202012Validator(schema_for_exam(RUBRIC_SCHEMA, exam_id)).validate(rubric)
+    Draft202012Validator(RUBRIC_SCHEMA).validate(rubric)
     official = transcription["answers"]
     if {k: v for k, v in rubric.items() if k != "answers"} != {k: v for k, v in transcription.items() if k != "answers"}:
         raise ValueError("Top-level transcription fields must be unchanged")

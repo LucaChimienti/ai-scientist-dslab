@@ -1,4 +1,4 @@
-"""Two judges, each with its own rubric; one request per judge; local MC check is a diagnostic only."""
+"""Two judges, each with its own rubric; per-problem (default) or whole-exam requests; local MC check is a diagnostic only."""
 import contextlib
 import io
 import json
@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from baseline_multimodal_harness import eval as evaluation
 from baseline_multimodal_harness.derive_rubrics import derive
 from baseline_multimodal_harness.eval_helpers.check_mc import compare
-from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, build_request, judge_settings
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, build_request, judge_settings, manifest_items, problem_groups
 from baseline_multimodal_harness.models import DEEPSEEK, GLM53, Settings
 from baseline_multimodal_harness.rubrics import rubric_path
 
@@ -65,7 +65,7 @@ class WholeExamGradingTests(unittest.TestCase):
         def fake(request, out, references, timeout, max_seconds):
             return json.loads(json.dumps(results[request['model']]))
         with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
-            report = evaluation.grade_exam(self.answer, self.solution, self.out)  # default: one request per exam
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)  # one request per exam
             self.assertEqual(api.call_count, 2)
             self.assertEqual(report['percentage'], 75.0)
             self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0})
@@ -77,7 +77,7 @@ class WholeExamGradingTests(unittest.TestCase):
             self.assertEqual(per_judge['local_mc_check']['awarded_points'], 0)  # 1_a unmatched locally
             self.assertEqual(per_judge['mc_awarded_points'], 1)               # judge matched it by content
             self.assertEqual(per_judge['unmatched_candidate_ids'], ['1_a'])
-            again = evaluation.grade_exam(self.answer, self.solution, self.out)
+            again = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
             self.assertEqual(api.call_count, 2)  # identical saved grades reused
             self.assertEqual(again['percentage'], 75.0)
 
@@ -90,15 +90,42 @@ class WholeExamGradingTests(unittest.TestCase):
             reason = 'check 2' if wanted == {'2'} and request['model'] == GLM53 else ''
             return {'grades': graded, 'human_review_recommended': bool(reason), 'human_review_reason': reason}
         with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
-            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=True)
+            report = evaluation.grade_exam(self.answer, self.solution, self.out)  # default: one request per problem
             self.assertEqual(api.call_count, 4)  # 2 problems x 2 judges
             self.assertEqual(report['percentage'], 100.0)
             glm = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/evaluation.json').read_text())
             self.assertEqual([g['rubric_item'] for g in glm['grades']], ['1a', '2'])
             self.assertEqual(glm['human_review_reason'], '[Problem 2] check 2')
             self.assertTrue(report['provisional'])
-            evaluation.grade_exam(self.answer, self.solution, self.out, split=True)
+            evaluation.grade_exam(self.answer, self.solution, self.out)
             self.assertEqual(api.call_count, 4)  # saved per-problem grades reused
+
+    def test_per_problem_request_is_trimmed_to_problem_and_dependencies(self):
+        rubric = {'exam_grading_rules': '', 'answers': [
+            dict(question_id='a', problem_id='P1', type='free_response', question='Q', answer='A1', max_points=1,
+                 partial_credit=[], grading_notes='', dependencies=[]),
+            dict(question_id='b', problem_id='P1', type='free_response', question='Q', answer='B1', max_points=1,
+                 partial_credit=[], grading_notes='', dependencies=['a']),
+            dict(question_id='c', problem_id='P2', type='free_response', question='Q', answer='C1', max_points=1,
+                 partial_credit=[], grading_notes='', dependencies=['b']),
+            dict(question_id='d', problem_id='P3', type='multiple_choice', question='Q', answer='a,c', max_points=1,
+                 partial_credit=[], grading_notes='', dependencies=[])]}
+        self.assertEqual(problem_groups(rubric['answers']), [('P1', ['a', 'b']), ('P2', ['c']), ('P3', ['d'])])
+        self.assertIn('Several options are correct', manifest_items(rubric['answers'])[3]['notes'])
+        self.assertEqual(manifest_items(rubric['answers'])[0]['notes'], '')
+        answers = {'answers': [dict(question_id=q, type='free_response', answer=f'cand-{q}') for q in 'abc'] +
+                              [dict(question_id='D', type='multiple_choice', answer='a,c')]}
+        request = build_request('PhysikI/abc123', json.dumps(rubric).encode(), json.dumps(answers).encode(),
+                                GLM53, judge_settings(GLM53), only=['c'])
+        user = request['messages'][1]['content']
+        for present in ('A1', 'B1', 'C1', 'cand-a', 'cand-b', 'cand-c'):  # c depends on b, b on a
+            self.assertIn(present, user)
+        self.assertNotIn('cand-D', user.replace('"D"', ''))  # other problems are left out
+        self.assertNotIn('"a,c"', user)
+        mismatched = {'answers': [dict(question_id='Problem 3', type='multiple_choice', answer='c')] + answers['answers'][:3]}
+        user = build_request('PhysikI/abc123', json.dumps(rubric).encode(), json.dumps(mismatched).encode(),
+                             GLM53, judge_settings(GLM53), only=['d'])['messages'][1]['content']
+        self.assertIn('cand-a', user)  # graded ID not found: complete candidate document kept
 
     def test_changed_transcription_invalidates_rubrics(self):
         data = json.loads(self.solution.read_text())

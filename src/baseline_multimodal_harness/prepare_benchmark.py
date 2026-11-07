@@ -34,7 +34,7 @@ from baseline_multimodal_harness.prepare_solutions import prepare_batch
 # Exams to prepare (Course/stem, separated by spaces).
 EXAMS = "PhysikI/f93frali PhysikII/q69nbn6t PhysikIII/a65v9b86"
 
-TRANSCRIBED = {"prepared", "cached"}
+TRANSCRIBED = {"prepared", "cached", "dataset"}
 
 
 def short(model: str) -> str:

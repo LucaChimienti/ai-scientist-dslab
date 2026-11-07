@@ -7,7 +7,8 @@ Usage:
 Defaults to the latest GLM 5.3 Flash answers on wq2npp8i. --solutions is the published
 transcription (data/prepared_solutions/<course>/<stem>/answers.json); each judge's rubric
 is read from rubrics/<judge>/ beside it (create with derive_rubrics.py). Every judge grades
-the whole exam in one request, MC included, following external/command_line_scoring.
+all items, MC included, following external/command_line_scoring.
+Each judge grades one problem per request (default; --whole-exam for one request per exam).
 The exam score is the mean of the judges' percentages; agreement metrics are reported
 and an exam is flagged when the judges' percentages differ by more than
 DISAGREEMENT_FLAG_POINTS. The local exact MC comparison is saved as a diagnostic only.
@@ -25,7 +26,6 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swissai import ROOT
-from baseline_multimodal_harness.mc_policy import exam_from_path
 from baseline_multimodal_harness.baseline_png_harness import validate_answers, write_json
 from baseline_multimodal_harness.eval_helpers.check_mc import compare, load, solution_for_exam, answer_for_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import (
@@ -40,14 +40,14 @@ DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam pe
 
 def exam_label(solution_path: Path) -> str:
     """Course/exam for prepared solutions (data/prepared_solutions/<course>/<stem>/answers.json)."""
-    return exam_from_path(solution_path) or exam_id_from_folder(solution_path.parent)
+    return exam_id_from_folder(solution_path.parent)
 
 
 def local_mc_diagnostic(answers: dict, solutions: dict, grades: list[dict], exam_id: str) -> dict:
     """Exact-letter MC check, compared with the judge; informational only."""
     if not any(s["type"] == "multiple_choice" for s in solutions.values()):
         return {"awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0, "judge_disagreements": []}
-    mc = compare(answers, solutions, exam_id=exam_id)
+    mc = compare(answers, solutions)
     judged = {g["rubric_item"]: number(g["awarded_points"]) for g in grades}
     mc["judge_disagreements"] = [
         {"question_id": q["question_id"], "local_status": q["status"], "local_points": q["awarded_points"],
@@ -98,11 +98,11 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
 
 
 def grade_with_judge(answer_path: Path, rubric_path: Path, transcription_path: Path, out: Path, model: str,
-                     settings: Settings, *, split: bool = False, dry_run: bool = False) -> dict:
+                     settings: Settings, *, split: bool = True, dry_run: bool = False) -> dict:
     """Whole exam in one request, or (split) one request per problem merged into one exam grade."""
     from baseline_multimodal_harness.batch_common import object_hash, save_json
 
-    identity = exam_from_path(transcription_path)
+    identity = exam_label(transcription_path)
     rubric = rubrics.load_rubric(rubric_path, transcription_path, exam_id=identity)
     answers, answer_hash = load(answer_path)
     solutions, rubric_hash = load(rubric_path)
@@ -177,7 +177,7 @@ def agreement(reports: dict[str, dict]) -> dict:
 def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tuple[str, ...] = JUDGES,
                glm_reasoning_effort: str = JUDGE_EFFORT["glm"], deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
                max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880,
-               split: bool = False, dry_run: bool = False) -> dict:
+               split: bool = True, dry_run: bool = False) -> dict:
     """Grade with every judge, then combine: mean of exam percentages plus agreement metrics."""
     from baseline_multimodal_harness.batch_common import save_json
 
@@ -235,8 +235,8 @@ def main() -> int:
     p.add_argument("--max-tokens", type=int, default=65536, help="Whole-exam output budget per judge, including reasoning")
     p.add_argument("--timeout", type=float, default=180)
     p.add_argument("--max-seconds", type=float, default=880, help="Per judge; the endpoint ends requests at ~900 s")
-    p.add_argument("--split-by-problem", action="store_true",
-                   help="One judge request per problem, merged into one exam grade (untested live; for slow settings)")
+    p.add_argument("--whole-exam", action="store_true",
+                   help="One judge request per exam instead of one per problem (GLM 5.3 fits only at low effort)")
     p.add_argument("--resume", type=Path, help="Resume an evaluation run folder; reuse validated saved grades")
     p.add_argument("--dry-run", action="store_true", help="Validate inputs and print the judge requests; no API calls or writes")
     args = p.parse_args()
@@ -246,7 +246,7 @@ def main() -> int:
     solution_path = (args.solutions or solution_for_exam(args.exam_dir, args.answer_model)).resolve()
     print(f"Answers: {answer_path}\nTranscription: {solution_path}", flush=True)
     settings = dict(judges=tuple(args.judges), glm_reasoning_effort=args.glm_reasoning_effort,
-                    deepseek_reasoning_effort=args.deepseek_reasoning_effort, split=args.split_by_problem,
+                    deepseek_reasoning_effort=args.deepseek_reasoning_effort, split=not args.whole_exam,
                     max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
     if args.dry_run:
         grade_exam(answer_path, solution_path, Path(), dry_run=True, **settings)

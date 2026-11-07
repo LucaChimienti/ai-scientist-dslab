@@ -1,9 +1,10 @@
-"""Grade one complete candidate answer JSON against one judge's rubric JSON.
+"""Grade one candidate answer JSON against one judge's rubric JSON.
 
-Mirrors external/command_line_scoring: one request per exam, prompt template plus a
-generated manifest, the rubric as Document 1 and the candidate answer JSON as Document 2,
-and the toolkit's result format with an exam-level review flag. All items, multiple
-choice included, are graded by the judge. Each judge uses the rubric it derived itself.
+Mirrors external/command_line_scoring: prompt template plus a generated manifest, the rubric
+as Document 1 and the candidate answer JSON as Document 2, and the toolkit's result format
+with an exam-level review flag. Requests cover one problem each (default; the documents are
+trimmed to that problem and the earlier items it depends on) or the whole exam. All items,
+multiple choice included, are graded by the judge. Each judge uses the rubric it derived itself.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import json
 from pathlib import Path
 import re
 
-from baseline_multimodal_harness.mc_policy import MULTI_SELECT_EXAM
+from baseline_multimodal_harness.mc_policy import is_multi_select
 from baseline_multimodal_harness.models import DEEPSEEK, GLM53, MODEL_KINDS, Settings
 from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 from baseline_multimodal_harness.text_llm import stream_json
@@ -36,9 +37,8 @@ RESULT_SCHEMA = {
 USER_TEXT = ("Document 1 is the official solution JSON (the rubric). Document 2 is one complete "
              "candidate answer JSON. Read every entry and grade exactly the manifest items. "
              "Return only the required JSON.")
-MULTI_SELECT_NOTE = ("Multiple-choice items may have several correct options, written as comma-separated "
-                     "letters. Full points only when the final selected set equals the official set; "
-                     "option order is irrelevant.")
+MULTI_SELECT_NOTE = ("Several options are correct, written as comma-separated labels. Full points only "
+                     "when the final selected set equals the official set; option order is irrelevant.")
 
 
 # Standard judges (decided 2026-11-07): GLM 5.3 at low (high/max exceed the ~900 s endpoint limit on a
@@ -79,11 +79,14 @@ def manifest_items(solutions: list[dict]) -> list[dict]:
         maximum = number(s["max_points"])
         kind = "Multiple choice" if s["type"] == "multiple_choice" else "Free response"
         match = re.match(r"\d+", s["question_id"])
+        notes = s.get("grading_notes", "")
+        if is_multi_select(s):
+            notes = f"{MULTI_SELECT_NOTE} {notes}".strip()
         item = {"rubric_item": s["question_id"], "rubric_name": f"{kind} {s['question_id']}",
                 "max_points": numeric(maximum), "part_id": s["question_id"],
-                "problem_id": match.group() if match else s["question_id"],
+                "problem_id": s.get("problem_id") or (match.group() if match else s["question_id"]),
                 "question_type": s["type"], "partial_credit_source": s.get("partial_credit_source", "official"),
-                "notes": s.get("grading_notes", ""), "dependencies": s.get("dependencies", [])}
+                "notes": notes, "dependencies": s.get("dependencies", [])}
         if s["type"] == "multiple_choice" or is_all_or_nothing(s):
             item.update(score_mode="allowed", allowed_points=sorted({0, numeric(maximum)}))
         else:
@@ -100,20 +103,47 @@ def problem_groups(solutions: list[dict]) -> list[tuple[str, list[str]]]:
     return list(groups.items())
 
 
+def scoped_rubric(rubric: dict, only: list[str]) -> dict:
+    """The graded items plus the earlier items they depend on (transitively), in exam order."""
+    entries = {a["question_id"]: a for a in rubric["answers"]}
+    wanted, stack = set(only), list(only)
+    while stack:
+        for dependency in entries[stack.pop()].get("dependencies", []):
+            if dependency in entries and dependency not in wanted:
+                wanted.add(dependency)
+                stack.append(dependency)
+    return {**rubric, "answers": [a for a in rubric["answers"] if a["question_id"] in wanted]}
+
+
+def scoped_candidate(candidate: dict, rubric_ids: list[str], only: list[str]) -> dict:
+    """Candidate entries whose IDs match the scoped rubric (ignoring case and punctuation). If any
+    graded item has no matching ID, the complete candidate document is kept so the judge can match
+    answers by content."""
+    def key(qid: str) -> str:
+        return re.sub(r"[^0-9a-z]", "", qid.lower())
+    wanted = {key(q) for q in rubric_ids}
+    kept = [a for a in candidate["answers"] if key(a["question_id"]) in wanted]
+    if {key(q) for q in only} <= {key(a["question_id"]) for a in kept}:
+        return {**candidate, "answers": kept}
+    return candidate
+
+
 def build_prompt(exam_id: str, rubric: dict, rubric_bytes: bytes, only: list[str] | None = None) -> str:
     items = manifest_items(rubric["answers"])
     if only is not None:
         items = [i for i in items if i["rubric_item"] in only]
-    notes = [n for n in (MULTI_SELECT_NOTE if exam_id == MULTI_SELECT_EXAM else "",
-                         rubric.get("exam_grading_rules", "").strip()) if n]
+    notes = [n for n in (rubric.get("exam_grading_rules", "").strip(),) if n]
     contract = {"exam_id": exam_id, "expected_item_count": len(items),
                 "expected_total_max_points": numeric(sum((number(i["max_points"]) for i in items), Decimal(0))),
                 "rubric_sha256": hashlib.sha256(rubric_bytes).hexdigest(),
                 "exam_notes": "\n".join(notes), "items": items}
     if only is not None:
         contract["scope"] = ("This request grades only the manifest items listed here (one problem); the other "
-                             "problems are graded in separate requests. Use both complete documents as context, "
-                             "e.g. for dependencies and cross-references, but return grades only for these items.")
+                             "problems are graded in separate requests. Document 1 holds this problem's rubric "
+                             "entries and the earlier entries they depend on; Document 2 holds the candidate's "
+                             "matching answers, or the complete candidate document when its question IDs could "
+                             "not be matched. Use both documents as context, e.g. for dependencies, but return "
+                             "grades only for the manifest items.")
     return (f"EXAM_ID: {exam_id}\n" + PROMPT_TEMPLATE +
             "\n\nEXAM-SPECIFIC MANIFEST AND POLICIES\n" + json.dumps(contract, ensure_ascii=False, indent=2) + "\n")
 
@@ -123,14 +153,19 @@ def build_request(exam_id: str, rubric_bytes: bytes, answer_bytes: bytes, model:
     rubric = json.loads(rubric_bytes)
     if any(not isinstance(s.get("question"), str) or not s["question"].strip() for s in rubric["answers"]):
         raise ValueError("Missing question text: regenerate/review the solution JSON before evaluation")
-    candidate = json.dumps(json.loads(answer_bytes), ensure_ascii=False, indent=1)
+    candidate = json.loads(answer_bytes)
+    document = rubric
+    if only is not None:
+        document = scoped_rubric(rubric, only)
+        candidate = scoped_candidate(candidate, [a["question_id"] for a in document["answers"]], only)
     return dict(
         model=model, **settings.request_options(model),
         response_format={"type": "json_object"}, stream=True, stream_options={"include_usage": True},
         messages=[{"role": "system", "content": build_prompt(exam_id, rubric, rubric_bytes, only)},
                   {"role": "user", "content": f"{USER_TEXT}\n\nDOCUMENT 1: OFFICIAL SOLUTION JSON (RUBRIC)\n"
-                                              f"{json.dumps(rubric, ensure_ascii=False, indent=1)}"
-                                              f"\n\nDOCUMENT 2: CANDIDATE ANSWER JSON\n{candidate}"}],
+                                              f"{json.dumps(document, ensure_ascii=False, indent=1)}"
+                                              f"\n\nDOCUMENT 2: CANDIDATE ANSWER JSON\n"
+                                              f"{json.dumps(candidate, ensure_ascii=False, indent=1)}"}],
     )
 
 

@@ -25,7 +25,6 @@ if not __package__:
 
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, exam_pages, main as run_png_harness
 
-from baseline_multimodal_harness.mc_policy import schema_for_exam
 from baseline_multimodal_harness.scoring_rules import is_binary_one_point
 
 SOLUTION_SCHEMA = deepcopy(ANSWER_SCHEMA)
@@ -50,6 +49,9 @@ _entry["properties"].update({
     },
     "grading_notes": {"type": "string"},
     "dependencies": {"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
+    # Optional; set by prepare_from_dataset.py. Groups items into problems for per-problem grading
+    # (otherwise the leading number of question_id is used).
+    "problem_id": {"type": "string", "minLength": 1},
 })
 _entry["allOf"][0]["then"]["properties"]["partial_credit"] = {"maxItems": 0}
 
@@ -86,8 +88,9 @@ Return one JSON object with an "answers" array, in exam order. Each entry has:
   axes, and geometry, so the text-only evaluator has its visual context.
   Do not reconstruct a missing question from its answer. If question text is
   absent or illegible, use null and explain the limitation in grading_notes.
-- "answer": for multiple choice, ONLY the official selected lowercase option
-  letter ("a", "b", "c", "d", etc.), with no explanation. Identify it from
+- "answer": for multiple choice, ONLY the official option label in lowercase,
+  as printed ("a", "b", "iii", etc.), with no explanation; if several options
+  are officially correct, all of them comma-separated ("a,c"). Identify it from
   explicit answer markings, the official answer grid, or bold option formatting;
   do not choose an option by solving the question yourself. For free response,
   faithfully transcribe the official worked solution for that sub-question in
@@ -162,7 +165,7 @@ Return valid JSON only, without Markdown fences or commentary.
 
 
 def validate_solutions(value: dict, *, exam_id: str = "") -> None:
-    Draft202012Validator(schema_for_exam(SOLUTION_SCHEMA, exam_id)).validate(value)
+    Draft202012Validator(SOLUTION_SCHEMA).validate(value)
     ids = [a["question_id"].strip() for a in value["answers"]]
     if any(not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError("Question IDs must be nonempty and unique")

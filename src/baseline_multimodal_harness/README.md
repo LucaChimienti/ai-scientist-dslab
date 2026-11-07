@@ -5,7 +5,39 @@ root with the project Python environment. Data stays git-ignored under `data/`.
 
 ## Pipeline
 
-**Steps 1 + 2 in one go: `prepare_benchmark.py`.** Edit the `EXAMS` variable at the top of
+**Benchmark references come from the dataset release (since 2026-11-07).** Step 1 is
+`prepare_from_dataset.py`, which publishes the exams of `data/dataset/v1/` (built by
+`src/build_dataset.py`, see `docs/dataset.md`) as prepared solutions; transcription with
+`prepare_solutions.py` is kept for exams outside the release. Then derive the rubrics and
+run any harness:
+
+```bash
+python -u src/baseline_multimodal_harness/prepare_from_dataset.py                  # 86 exams, no API calls
+python -u src/baseline_multimodal_harness/derive_rubrics.py --workers 8           # each judge's partial credit
+python -u src/baseline_multimodal_harness/run_benchmark.py --model CSCS-Inference/google/gemma-4-31B-it
+```
+
+`prepare_from_dataset.py` skips the 8 exams with a `selection_rule` (students answer only
+a subset of the problems; the exam percentage divides by every item). It keeps only rubric
+steps whose points are printed in the official solution (`given`). Parts whose points the
+transcribing model split (`generated`, or the generated rest of a `mixed` part) get a
+grading note and become derivation targets, so each judge grades with partial credit it
+derived itself; parts worth at most one point without given steps are scored 0 or full
+marks. Each item carries `problem_id` from the dataset, which groups the per-problem judge
+requests. The script renders the exam pages into `data/items/<course>/<stem>/pages/` for
+image harnesses, checks that the PDF is the one the dataset was built from, and never
+overwrites a published reference with different content without archiving it.
+`prepare_solutions.py` does not re-transcribe an exam published from the dataset unless
+`--force` is given.
+
+**Answer format (all harnesses).** A harness writes one `answers.json` per exam,
+`{"answers": [{"question_id", "type", "answer"}]}`, with the dataset's part IDs where the
+harness knows them. Multiple-choice answers are the selected option labels in lowercase as
+printed (`b`, `iii`), comma-separated when several are selected (`a,c`); a multi-select
+item scores only with the complete official set. `eval.grade_exam(answers, reference, out)`
+then grades it with both judges, whatever the harness.
+
+**Transcription route: steps 1 + 2 in one go: `prepare_benchmark.py`.** Edit the `EXAMS` variable at the top of
 the script (or pass `--exams`) and run:
 
 ```bash
@@ -28,7 +60,7 @@ exams transcribed with an older prompt are transcribed again.
 | 1 Transcribe | `prepare_solutions.py --exams …` | GLM 5.3 Flash, effort high, temperature 0 (as in harness v2), one vision request per exam | `prepared_solutions/<exam>/answers.json` |
 | 2 Derive per-step partial credit | `derive_rubrics.py` | DeepSeek V4.1 Flash 1017 (effort 50, retried once at 5 on a time-limit failure) and GLM 5.3 (high, retried once at low on a time-limit failure), separately (text) | `prepared_solutions/<exam>/rubrics/<model>/answers.json` |
 | 3 Answer | `run_benchmark.py --model …` | model under test (vision) | `mulidmodal_hanress_benchmark/<model>/<exam>/<run>/answers.json` |
-| 4 Grade | inside `run_benchmark.py`, or `eval.py` | GLM 5.3 (low) and DeepSeek (max), each with its own rubric | `<run>/grades/<judge>/evaluation.json` + combined `grades/evaluation.json` |
+| 4 Grade | inside `run_benchmark.py`, or `eval.py` | GLM 5.3 (low) and DeepSeek (max), each with its own rubric, one request per problem | `<run>/grades/<judge>/evaluation.json` + combined `grades/evaluation.json` |
 
 **Endpoint time limit.** Requests to the Swiss AI endpoint end at about 900 s
 (observed, not documented: several runs on two deployments stopped at 903–907 s with
@@ -240,16 +272,21 @@ with the existing baseline prompt. Solutions and rubrics are never included.
 Each exam is graded immediately after answering by two judges, DeepSeek V4.1
 Flash 1017 at `max` effort and GLM 5.3 at `low` effort (`JUDGE_EFFORT` in
 `eval_helpers/evaluate_exam.py`), each with the rubric it derived itself. Each judge
-makes one request per exam that grades every item, multiple choice included. GLM 5.3
-at high or max exceeds the endpoint's ~900 s limit on a whole exam; DeepSeek at max
-took 490 s on PhysikI/f93frali. `--judge-split-by-problem` (untested live) sends one
-request per problem instead, merged into one validated exam grade. This
+makes one request per problem (grouped by `problem_id`, else by the leading number of the
+question ID) that grades every item of that problem, multiple choice included; the
+results are merged into one validated exam grade. Each request carries only that
+problem's rubric entries and the earlier entries they depend on, and the candidate's
+answers with matching IDs (ignoring case and punctuation); if a graded item has no
+matching ID, the complete candidate document is sent so the judge can match by content.
+`--judge-whole-exam` sends one request per exam instead: GLM 5.3 at high or max exceeds
+the endpoint's ~900 s limit on a whole exam; DeepSeek at max took 490 s on
+PhysikI/f93frali. This
 follows `external/command_line_scoring`: its prompt template
 (`eval_helpers/prompt.template.txt`, adapted from PDFs to JSON) plus a generated
 manifest, with the full official solution JSON as the rubric (Document 1) and the full
 candidate answer JSON as the submission (Document 2). The answering model never
 receives the reference solutions. Configure grading with
-`--judge-reasoning-effort low|high|max` (GLM 5.3, default low),
+`--judge-whole-exam`, `--judge-reasoning-effort low|high|max` (GLM 5.3, default low),
 `--judge-deepseek-reasoning-effort` (default max), `--judge-max-tokens` (default 65536),
 `--judge-timeout` (180 seconds), and `--judge-max-seconds` (880 seconds per request).
 
@@ -271,7 +308,8 @@ data/mulidmodal_hanress_benchmark/
           <judge>/
             evaluation.json           # total / maximum, item grades, review flag
             inputs.json
-            request.json, grades.json # whole-exam judge request and validated result
+            problems/<problem>/       # per-problem request.json, grades.json, attempts/
+            grades.json               # merged exam grade (whole-exam mode: request.json here)
             mc_check.json             # local exact MC check (diagnostic only)
             attempts/<run_id>/...     # raw judge response, reasoning, provenance
     batches/<batch_id>/summary.json    # benchmark score and all exam run links
@@ -328,8 +366,8 @@ Answer lookup prefers the new model/exam run folders, falling back to historical
 use the full API ID if multiple providers share a model name. Evaluation prefers
 `data/prepared_solutions/<course>/<stem>/answers.json` when
 available. `--solutions` overrides it; legacy solution runs remain the fallback.
-Both judges grade all items in one whole-exam request each (`--split-by-problem` for
-one request per problem), each with its own rubric from `rubrics/<judge>/` beside the
+Both judges grade all items with one request per problem (`--whole-exam` for one
+request per exam), each with its own rubric from `rubrics/<judge>/` beside the
 transcription (`--judges` selects a subset). `--glm-reasoning-effort` defaults to `low`
 and `--deepseek-reasoning-effort` to `max`. The default judge output budget is 65,536
 tokens per request, including reasoning.
@@ -362,13 +400,14 @@ Extraction accuracy and judge decisions still need independent review.
 The integration tests use synthetic PDFs, temporary directories, and mocked API
 responses. No real exam data is sent and no paid inference runs during tests.
 
-Exam-specific exception: `PhysikIII/cv5arst3` permits multiple correct MC options.
-Use comma-separated letters (`a,b`). The judge prompt states that full points
-require the exact official set, in any order; the local diagnostic compares sets. Other
-exams retain single-letter validation. Missing official answers still block
-publication; this exception does not supply a missing gold answer.
+Multiple choice: any item may have several correct options (the official answer is
+then a comma-separated set, e.g. `a,c`) and option labels may be roman numerals (`iii`).
+For multi-select items the judge manifest states that full points require the exact
+official set, in any order; the local diagnostic compares sets. Missing official answers
+still block publication.
 
-The judge sees the complete candidate JSON and matches answers by content, so a
+The judge matches answers by content (in per-problem mode, when IDs do not match it
+receives the complete candidate JSON), so a
 differently written question ID can still be graded; such IDs are listed in
 `unmatched_candidate_ids`. Unanswered items receive zero from the judge. The full
 reference maximum remains the denominator.

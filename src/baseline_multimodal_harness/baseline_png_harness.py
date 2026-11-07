@@ -29,7 +29,7 @@ from baseline_multimodal_harness.recovery import parse_json_response
 from baseline_multimodal_harness.models import Settings, add_generation_args, settings_from_args
 from baseline_multimodal_harness.output_paths import exam_runs, exam_id_from_folder
 
-from baseline_multimodal_harness.mc_policy import exam_from_path, schema_for_exam, MULTI_SELECT_EXAM
+from baseline_multimodal_harness.mc_policy import MC_ANSWER_PATTERN
 
 DEFAULT_MODEL = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
 DEFAULT_EXAM = ROOT / "data/items/PhysikI/wq2npp8i"
@@ -41,8 +41,10 @@ Return one JSON object with an "answers" array, in exam order. Each entry has:
 - "question_id": the printed hierarchical identifier plus sub-question letter,
   e.g. "1.2c" or "3b". Use separate entries for separately labelled sub-questions.
 - "type": "multiple_choice" or "free_response".
-- "answer": for multiple choice, ONLY the selected lowercase option letter
-  ("a", "b", "c", "d", etc.), with no explanation. For free response, provide
+- "answer": for multiple choice, ONLY the selected option label in lowercase,
+  as printed ("a", "b", "iii", etc.), with no explanation; if the question asks
+  for every correct option, give all selected labels comma-separated ("a,c").
+  For free response, provide
   the answer in the exam's language, including the derivation or justification
   requested, final expressions and units. Express mathematics using LaTeX strings
   with backslashes properly escaped for JSON. For a requested sketch, describe
@@ -67,7 +69,7 @@ ANSWER_SCHEMA = {
             },
             "allOf": [{
                 "if": {"properties": {"type": {"const": "multiple_choice"}}},
-                "then": {"properties": {"answer": {"pattern": "^[a-z]$"}}},
+                "then": {"properties": {"answer": {"pattern": MC_ANSWER_PATTERN}}},
             }],
         },
     }},
@@ -91,7 +93,7 @@ def exam_pages(exam_dir: Path, prefix: str = "exam") -> list[Path]:
 
 
 def validate_answers(value: dict, *, exam_id: str = "") -> None:
-    Draft202012Validator(schema_for_exam(ANSWER_SCHEMA, exam_id)).validate(value)
+    Draft202012Validator(ANSWER_SCHEMA).validate(value)
     ids = [a["question_id"].strip() for a in value["answers"]]
     if any(not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError("Question IDs must be nonempty and unique")
@@ -127,10 +129,7 @@ def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
              page_prefix: str = "exam", answer_schema: dict = ANSWER_SCHEMA,
              validator=validate_answers, page_labels: list[str] | None = None) -> Path:
     """One streaming request; preserve every attempt, raise on failure. No CLI state."""
-    identity = exam_from_path(exam_dir)
-    answer_schema = schema_for_exam(answer_schema, identity)
-    if identity == MULTI_SELECT_EXAM:
-        prompt += "\nExam-specific MC exception: multiple options may be correct. Return ALL selected option letters as a comma-separated lowercase string, e.g. a,b. This overrides any single-letter instruction above. Select the complete set; no partial credit."
+    identity = exam_id_from_folder(exam_dir)
     settings.request_options(model)  # Validate before writing output.
     if not pages:
         raise ValueError("No page images supplied")

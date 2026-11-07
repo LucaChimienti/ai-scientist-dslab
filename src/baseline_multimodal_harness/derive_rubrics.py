@@ -25,6 +25,7 @@ from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.models import RUBRIC_MODELS, MODEL_KINDS, Settings, available_models, effort_arg
 from baseline_multimodal_harness import rubrics
 from baseline_multimodal_harness.text_llm import stream_json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 DEFAULT_SETTINGS = dict(max_tokens=65536, temperature=0.0, timeout=180, max_seconds=1800)
@@ -164,29 +165,40 @@ def main() -> int:
     p.add_argument("--max-tokens", type=int, default=DEFAULT_SETTINGS["max_tokens"])
     p.add_argument("--timeout", type=float, default=DEFAULT_SETTINGS["timeout"])
     p.add_argument("--max-seconds", type=float, default=880, help="The endpoint ends requests at ~900 s")
+    p.add_argument("--workers", type=int, default=1, help="Parallel (exam, model) derivations (default 1)")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="List targets only; no API calls or writes")
     args = p.parse_args()
+    if args.workers < 1:
+        p.error("--workers must be at least 1")
     ids = common.unique_ids(args.exams) if args.exams else common.read_manifest(args.benchmark_file)
     if not args.dry_run:
         live = set(available_models(include_text_only=True))
         missing = [m for m in args.models if m not in live]
         if missing:
             raise SystemExit(f"Models not currently available: {missing}")
-    results = []
-    for index, exam in enumerate(ids, 1):
-        print(f"Exam {exam} — {index}/{len(ids)}", flush=True)
-        for model in args.models:
-            settings, fallback = rubric_settings(
-                model, glm_effort=args.glm_reasoning_effort, glm_fallback=args.glm_fallback_effort,
-                deepseek_effort=args.deepseek_reasoning_effort, deepseek_fallback=args.deepseek_fallback_effort,
-                max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
-            try:
-                results.append(derive(exam, model, settings, force=args.force, dry_run=args.dry_run,
-                                      fallback_effort=fallback))
-            except (OSError, ValueError, KeyError) as exc:
-                print(f"  {model}: cannot derive ({exc})", flush=True)
-                results.append({"exam_id": exam, "model": model, "status": "failed", "error": str(exc)})
+    def run(exam: str, model: str) -> dict:
+        settings, fallback = rubric_settings(
+            model, glm_effort=args.glm_reasoning_effort, glm_fallback=args.glm_fallback_effort,
+            deepseek_effort=args.deepseek_reasoning_effort, deepseek_fallback=args.deepseek_fallback_effort,
+            max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
+        try:
+            return derive(exam, model, settings, force=args.force, dry_run=args.dry_run, fallback_effort=fallback)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"  {exam} {model}: cannot derive ({exc})", flush=True)
+            return {"exam_id": exam, "model": model, "status": "failed", "error": str(exc)}
+
+    jobs = [(exam, model) for exam in ids for model in args.models]
+    if args.workers == 1:
+        results = []
+        for index, exam in enumerate(ids, 1):
+            print(f"Exam {exam} — {index}/{len(ids)}", flush=True)
+            results.extend(run(exam, model) for model in args.models)
+    else:  # each (exam, model) writes only its own rubric folder
+        with ThreadPoolExecutor(args.workers) as pool:
+            results = list(pool.map(lambda job: run(*job), jobs))
+        for r in results:
+            print(f"{r['exam_id']} {r['model']}: {r['status']}", flush=True)
     failed = [r for r in results if r["status"] == "failed"]
     if not args.dry_run:
         out = ROOT / "data/prepared_solutions/rubric_batches" / common.run_id() / "summary.json"
