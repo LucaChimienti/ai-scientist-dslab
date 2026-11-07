@@ -1,5 +1,8 @@
 """Answering runner: a model sits the exams in data/items/ (questions only) and writes raw answers.
 
+Dataset v0 / exact-match evaluation only. Text benchmarks on dataset v1, graded by the two judges,
+run through src/baseline_multimodal_harness/run_benchmark.py --input text (same per-problem design).
+
 One call per problem (context + all its parts, as a student sees it). The model must end with a
 "### FINAL ANSWERS" block, one line per part id; src/score_answers.py scores that block.
 Only exam QUESTIONS are sent, never solutions or rubrics, so this runner is the one place where a

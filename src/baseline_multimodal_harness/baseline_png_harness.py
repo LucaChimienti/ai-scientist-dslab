@@ -127,11 +127,13 @@ def use_json_response_format(model: str, settings: Settings) -> bool:
 def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
              prompt: str = PROMPT, settings: Settings = Settings(),
              page_prefix: str = "exam", answer_schema: dict = ANSWER_SCHEMA,
-             validator=validate_answers, page_labels: list[str] | None = None) -> Path:
-    """One streaming request; preserve every attempt, raise on failure. No CLI state."""
+             validator=validate_answers, page_labels: list[str] | None = None,
+             require_pages: bool = True) -> Path:
+    """One streaming request; preserve every attempt, raise on failure. No CLI state.
+    With require_pages=False and no pages, the prompt is sent as plain text (text-only models)."""
     identity = exam_id_from_folder(exam_dir)
     settings.request_options(model)  # Validate before writing output.
-    if not pages:
+    if not pages and require_pages:
         raise ValueError("No page images supplied")
     if page_labels is not None and len(page_labels) != len(pages):
         raise ValueError("Each page must have exactly one label")
@@ -144,7 +146,7 @@ def run_pngs(exam_dir: Path, pages: list[Path], out: Path, *, model: str,
         inputs.append({"label": label, "page": number, "path": str(path.relative_to(exam_dir)),
                        "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob)})
         content.extend([{"type": "text", "text": label}, image_part(blob)])
-    request = dict(model=model, messages=[{"role": "user", "content": content}],
+    request = dict(model=model, messages=[{"role": "user", "content": content if pages else prompt}],
                    **settings.request_options(model),
                    stream=True, stream_options={"include_usage": True})
     if use_json_response_format(model, settings):

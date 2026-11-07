@@ -77,6 +77,13 @@ class WholeExamGradingTests(unittest.TestCase):
             self.assertEqual(per_judge['local_mc_check']['awarded_points'], 0)  # 1_a unmatched locally
             self.assertEqual(per_judge['mc_awarded_points'], 1)               # judge matched it by content
             self.assertEqual(per_judge['unmatched_candidate_ids'], ['1_a'])
+            # Judge-free MC baseline: 1_a does not match 1a exactly, so exact match awards 0 while both
+            # judges award 1; the mixed score takes MC from exact match and FR from the judges' mean.
+            exact = report['mc_exact_match']
+            self.assertEqual((exact['awarded_points'], exact['max_points'], exact['items']), (0, 1, 1))
+            self.assertEqual(exact['per_judge'][GLM53], {'mc_awarded_points': 1.0, 'agreeing_items': 0,
+                                                         'agreement_rate': 0.0, 'disagreeing_item_ids': ['1a']})
+            self.assertEqual(report['percentage_mc_exact'], 25.0)  # (0 + mean(1, 0)) / 2
             again = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
             self.assertEqual(api.call_count, 2)  # identical saved grades reused
             self.assertEqual(again['percentage'], 75.0)
@@ -151,6 +158,22 @@ class WholeExamGradingTests(unittest.TestCase):
         user = build_request('PhysikI/abc123', json.dumps(rubric).encode(), json.dumps(mismatched).encode(),
                              GLM53, judge_settings(GLM53), only=['d'])['messages'][1]['content']
         self.assertIn('cand-a', user)  # graded ID not found: complete candidate document kept
+
+    def test_batch_summary_reports_exact_match_mc_beside_the_judges(self):
+        from baseline_multimodal_harness.run_benchmark import update_score
+        def exam(awarded, agree):
+            return {'status': 'completed', 'percentage': 50.0, 'percentage_mc_exact': 40.0,
+                    'per_judge_percentage': {m: 50.0 for m in JUDGES},
+                    'mc_exact_match': {'awarded_points': awarded, 'max_points': 4, 'items': 4,
+                                       'per_judge': {m: {'mc_awarded_points': 3, 'agreeing_items': agree} for m in JUDGES}}}
+        summary = {'exams': [exam(2, 3), exam(4, 4), {'status': 'completed', 'percentage': 80.0,
+                                                      'percentage_mc_exact': 80.0, 'mc_exact_match': None,
+                                                      'per_judge_percentage': {m: 80.0 for m in JUDGES}}]}
+        update_score(summary)
+        exact = summary['mc_exact_match']
+        self.assertEqual((exact['exams'], exact['items'], exact['awarded_points'], exact['percentage']), (2, 8, 6.0, 75.0))
+        self.assertEqual(exact['per_judge'][GLM53], {'mc_awarded_points': 6, 'item_agreement_rate': 7 / 8})
+        self.assertAlmostEqual(summary['benchmark_score_mc_exact_percent'], 160 / 3)
 
     def test_changed_transcription_invalidates_rubrics(self):
         data = json.loads(self.solution.read_text())

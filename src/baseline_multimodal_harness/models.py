@@ -33,7 +33,14 @@ MULTIMODAL_MODELS = {
        for size in ("8B", "70B") for suffix in ("", "-thinking")},
     **{f"RCP-AIaaS/swiss-ai/Apertus-v1.5-{size}": "toggle" for size in ("8B", "70B")},
 }
-TEXT_ONLY_MODELS = {GLM53: "glm_effort"}  # HTTP 400 "not a multimodal model" on image input
+# Text input only (HTTP 400 "not a multimodal model" on images, or images ignored). The three below
+# were added 2026-11-07 with the controls the v0 text runner (src/answer_exams.py) used on them.
+TEXT_ONLY_MODELS = {
+    GLM53: "glm_effort",
+    "CSCS-Inference/zai-org/GLM-5.2": "toggle",
+    "CSCS-Inference/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16": "toggle",
+    "RCP-AIaaS/openai/gpt-oss-120b": "openai_effort",  # accepts images but ignores them
+}
 MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
 # vLLM encoder levels for DeepSeek V4.1 (the DeepSeek API maps names differently); sent as integers.
 DEEPSEEK_EFFORT = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
@@ -104,6 +111,13 @@ class Settings:
                     template["thinking"] = True
                 if effort != "default":
                     template["reasoning_effort"] = DEEPSEEK_EFFORT.get(effort) or int(effort)
+        elif kind == "openai_effort":
+            if self.thinking != "auto":
+                raise ValueError(f"{model} has no thinking toggle")
+            if effort not in {"default", "low", "medium", "high"}:
+                raise ValueError("gpt-oss effort must be low, medium, or high")
+            if effort != "default":
+                result["reasoning_effort"] = effort
         elif kind == "qwen_effort":
             if effort not in {"default", "low", "medium", "xhigh"}:
                 raise ValueError("Qwen 3.8 effort must be low, medium, or xhigh")
@@ -138,6 +152,8 @@ class Settings:
             effective = "off" if self.thinking == "off" else (
                 "provider_default (50)" if self.reasoning_effort == "default"
                 else f"{self.reasoning_effort} ({DEEPSEEK_EFFORT.get(self.reasoning_effort) or int(self.reasoning_effort)})")
+        elif kind == "openai_effort":
+            effective = "provider_default (medium)" if self.reasoning_effort == "default" else self.reasoning_effort
         elif kind == "qwen_effort":
             effective = "off" if self.thinking == "off" else (
                 "provider_default" if self.reasoning_effort == "default" else self.reasoning_effort)

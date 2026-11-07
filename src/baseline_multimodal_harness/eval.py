@@ -208,6 +208,26 @@ def agreement(reports: dict[str, dict]) -> dict:
             "differing_items": differing}
 
 
+def mc_exact_match(answer_path: Path, solutions: dict, reports: dict[str, dict]) -> dict | None:
+    """Judge-free MC score (exact official option set) beside each judge's MC points; None without MC items."""
+    if not any(s["type"] == "multiple_choice" for s in solutions.values()):
+        return None
+    answers, _ = load(answer_path)
+    exact = compare(answers, solutions)
+    rows = {q["question_id"]: Decimal(str(q["awarded_points"])) for q in exact["questions"]}
+    per_judge = {}
+    for model, report in reports.items():
+        judged = {g["rubric_item"]: number(g["awarded_points"]) for g in report["grades"] if g["rubric_item"] in rows}
+        differing = [qid for qid, points in rows.items() if judged[qid] != points]
+        per_judge[model] = {"mc_awarded_points": float(sum(judged.values(), Decimal(0))),
+                            "agreeing_items": len(rows) - len(differing),
+                            "agreement_rate": (len(rows) - len(differing)) / len(rows),
+                            "disagreeing_item_ids": differing}
+    return {"awarded_points": exact["awarded_points"], "max_points": exact["max_points"],
+            "percentage": exact["awarded_points"] / exact["max_points"] * 100 if exact["max_points"] else None,
+            "items": len(rows), "counts": exact["counts"], "per_judge": per_judge}
+
+
 def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tuple[str, ...] = JUDGES,
                glm_reasoning_effort: str = JUDGE_EFFORT["glm"], deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
                max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880,
@@ -250,9 +270,19 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tup
         flag = combined["agreement"]["exam_percentage_difference"] > DISAGREEMENT_FLAG_POINTS
     combined.update(judge_disagreement_flag=flag, disagreement_threshold_points=DISAGREEMENT_FLAG_POINTS,
                     provisional=flag or any(r["provisional"] for r in reports.values()))
+    # Reported beside the main score: MC by exact match, free response by the judges (mean).
+    exact = mc_exact_match(answer_path, solutions, reports)
+    free = sum(r["free_response_awarded_points"] for r in reports.values()) / len(reports)
+    combined.update(mc_exact_match=exact, percentage_mc_exact=(
+        (exact["awarded_points"] + free) / float(maximum) * 100 if exact else percentage))
     save_json(out / "evaluation.json", combined)
     line = " | ".join(f"{m.rsplit('/', 1)[-1]} {r['percentage']:.2f}%" for m, r in reports.items())
     print(f"Exam grade: {percentage:.2f}% (mean; {line})", flush=True)
+    if exact:
+        judged = ", ".join(f"{m.rsplit('/', 1)[-1]} {j['mc_awarded_points']:g} ({j['agreement_rate']:.0%} items agree)"
+                           for m, j in exact["per_judge"].items())
+        print(f"  MC exact match: {exact['awarded_points']:g} / {exact['max_points']:g} points; judges: {judged}; "
+              f"exam with MC by exact match: {combined['percentage_mc_exact']:.2f}%", flush=True)
     if flag:
         print(f"  Judges disagree by {combined['agreement']['exam_percentage_difference']:.1f} percentage points: flagged", flush=True)
     return combined

@@ -2,6 +2,10 @@
 
 Use --benchmark-file data/prepared_solutions/benchmark_exams.txt --model MODEL_ID.
 --dry-run is entirely local; --list-models makes only a catalogue request.
+Answers one problem per request (per_problem.py; default) or the whole exam in one request
+(--whole-exam-answers, the original baseline). --input chooses what a per-problem request shows:
+pages (page images, default), text (the dataset transcription; text-only models allowed) or
+text+figures (transcription plus the problem's figure pages).
 """
 from __future__ import annotations
 
@@ -17,14 +21,17 @@ if not __package__:
 from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, PROMPT, exam_pages, run_pngs, validate_answers
-from baseline_multimodal_harness.models import Settings, add_generation_args, available_models, effort_arg, require_multimodal, settings_from_args
+from baseline_multimodal_harness.models import (Settings, add_generation_args, available_models, effort_arg,
+                                                 require_known, require_multimodal, settings_from_args)
 from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
-from baseline_multimodal_harness import rubrics
+from baseline_multimodal_harness import per_problem, rubrics
+
+ANSWERING = ("per_problem", "whole_exam")
 
 
-def preflight(root: Path, ids: list[str]) -> list[dict]:
+def preflight(root: Path, ids: list[str], answering: str = "per_problem", input_mode: str = "pages") -> list[dict]:
     """Validate the entire benchmark and capture immutable identities before inference."""
     snapshots = []
     for value in ids:
@@ -52,10 +59,17 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
             except OSError:
                 raise ValueError(f"Missing rubric for {judge}; run derive_rubrics.py: {value}") from None
             judged[judge] = {"rubric_path": str(rubric.resolve()), "rubric_sha256": common.digest(rubric)}
-        snapshots.append({"exam_id": value, "solution_path": str(path.resolve()), "rubrics": judged,
-                          "solution_sha256": common.digest(path),
-                          "preparation_provenance_sha256": common.digest(provenance_path),
-                          "exam_render": record, "max_points": float(maximum)})
+        snapshot = {"exam_id": value, "solution_path": str(path.resolve()), "rubrics": judged,
+                    "solution_sha256": common.digest(path),
+                    "preparation_provenance_sha256": common.digest(provenance_path),
+                    "exam_render": record, "max_points": float(maximum)}
+        if answering == "per_problem":
+            try:
+                per_problem.load_map(folder, data["answers"], input_mode)
+            except OSError:
+                raise ValueError(f"Missing page map; run prepare_from_dataset.py or use --whole-exam-answers: {value}") from None
+            snapshot["problem_pages_sha256"] = common.digest(per_problem.map_path(folder))
+        snapshots.append(snapshot)
     if not snapshots:
         raise ValueError("Benchmark manifest contains no exams")
     return snapshots
@@ -81,21 +95,45 @@ def update_score(summary: dict) -> None:
     summary["per_judge_benchmark_score_percent"] = {
         judge: float(sum(Decimal(str(e["per_judge_percentage"][judge])) for e in completed) / len(completed))
         for judge in JUDGES} if full and completed and all("per_judge_percentage" in e for e in completed) else None
+    # Judge-free MC baseline: exact-match MC points over the exams that have MC items, and how often
+    # each judge awards exactly the exact-match points. Exams graded before this existed are skipped.
+    with_mc = [e for e in completed if e.get("mc_exact_match")]
+    items = sum(e["mc_exact_match"]["items"] for e in with_mc)
+    awarded = sum(Decimal(str(e["mc_exact_match"]["awarded_points"])) for e in with_mc)
+    maximum = sum(Decimal(str(e["mc_exact_match"]["max_points"])) for e in with_mc)
+    summary["mc_exact_match"] = {
+        "exams": len(with_mc), "items": items, "awarded_points": float(awarded), "max_points": float(maximum),
+        "percentage": float(awarded / maximum * 100) if maximum else None,
+        "per_judge": {judge: {
+            "mc_awarded_points": sum(e["mc_exact_match"]["per_judge"][judge]["mc_awarded_points"] for e in with_mc),
+            "item_agreement_rate": sum(e["mc_exact_match"]["per_judge"][judge]["agreeing_items"] for e in with_mc) / items}
+            for judge in JUDGES} if items else {}}
+    summary["benchmark_score_mc_exact_percent"] = float(
+        sum(Decimal(str(e["percentage_mc_exact"])) for e in completed) / len(completed)) \
+        if full and completed and all("percentage_mc_exact" in e for e in completed) else None
 
 
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
-              dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None) -> dict:
-    require_multimodal(model)
+              dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None,
+              answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages") -> dict:
+    if answering not in ANSWERING or answer_workers < 1 or input_mode not in per_problem.INPUT_MODES:
+        raise ValueError("Invalid answering mode, input mode or worker count")
+    if answering == "whole_exam" and input_mode != "pages":
+        raise ValueError("Whole-exam answering reads page images only")
+    require_known(model) if input_mode == "text" else require_multimodal(model)
     judge = {**JUDGE_DEFAULTS, **(grading_settings or {})}
     if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"}:
         raise ValueError("Invalid judge settings")
     if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds", "workers")):
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
-    snapshots = preflight(root, ids)
-    fingerprint = {"mode": "scored_multimodal_batch_v4_two_judges", "model": model, "recovery_policy": RECOVERY_POLICY,
+    snapshots = preflight(root, ids, answering, input_mode)
+    whole = answering == "whole_exam"
+    fingerprint = {"mode": "scored_multimodal_batch_v5_two_judges", "answering": answering, "model": model,
+                   **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
+                   "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
                    "settings": settings.record(model), "manifest_ids": ids,
-                   "prompt_sha256": common.object_hash(PROMPT),
+                   "prompt_sha256": common.object_hash(PROMPT if whole else per_problem.prompt_template(input_mode)),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,
                    "judges": {m: judge_settings(m, **{k: v for k, v in judge.items() if k not in {"split", *NOT_FINGERPRINTED}}).record(m) for m in JUDGES},
                    "grading_settings": {k: v for k, v in judge.items() if k not in NOT_FINGERPRINTED},
@@ -107,18 +145,22 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             raise ValueError("Cannot resume: model, inputs, generation/grading settings, prompt, or schema changed")
         out = resume
     else:
-        out = model_root(root, model) / "batches" / common.run_id()
+        out = model_root(root, model, input_mode) / "batches" / common.run_id()
         summary = {"batch_id": out.name, "status": "running", "model": model, "fingerprint": fingerprint,
                    "exams": [{"exam_id": value, "status": "pending", "attempts": []} for value in ids]}
     update_score(summary)
     if dry_run:
         for snapshot in snapshots:
-            print(f"{snapshot['exam_id']}: {snapshot['exam_render']['page_count']} ordered exam PNGs -> {model}; "
+            folder = root / "data/items" / snapshot["exam_id"]
+            requests = (f"{snapshot['exam_render']['page_count']} ordered exam PNGs" if whole else
+                        f"{len(json.loads(per_problem.map_path(folder).read_text(encoding='utf-8'))['problems'])} problem requests")
+            print(f"{snapshot['exam_id']}: {requests} -> {model}; "
                   f"grade / {snapshot['max_points']:g} points with {', '.join(JUDGES)}")
         print("Local preflight passed; live model availability will be checked before inference.")
-        print(json.dumps({"fingerprint": fingerprint, "prompt": PROMPT}, indent=2, ensure_ascii=False))
+        print(json.dumps({"fingerprint": fingerprint, "prompt": PROMPT if whole else per_problem.prompt_template(input_mode)},
+                         indent=2, ensure_ascii=False))
         return summary
-    if model not in available_models():
+    if model not in available_models(include_text_only=input_mode == "text"):
         raise ValueError(f"Model is not currently available: {model}")
     out.mkdir(parents=True, exist_ok=True)
     summary["status"] = "running"
@@ -129,7 +171,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
         folder = root / "data/items" / value
         print(f"Exam {value} — {index}/{len(ids)}", flush=True)
         try:
-            if preflight(root, [value])[0] != snapshot:
+            if preflight(root, [value], answering, input_mode)[0] != snapshot:
                 raise ValueError(f"Inputs changed after preflight: {value}")
             if entry.get("answers_path"):
                 result = Path(entry["answers_path"])
@@ -138,6 +180,17 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 if common.digest(result) != entry["answers_sha256"] or provenance["status"] != "completed":
                     raise ValueError("Saved answer hash/status mismatch")
                 print("  Reusing validated answers", flush=True)
+            elif not whole:
+                run_dir = Path(entry.get("answer_dir") or exam_runs(root, model, value, input_mode) / common.run_id())
+                entry.update(answer_dir=str(run_dir.resolve()), status="answering")
+                common.save_json(out / "summary.json", summary)
+                references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
+                result = per_problem.answer_exam(folder, references, run_dir, model=model, settings=settings,
+                                                 workers=answer_workers, mode=input_mode)
+                answered = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
+                entry.update(answers_path=str(result.resolve()), answers_sha256=common.digest(result),
+                             failed_problems=answered["failed_problems"],
+                             unanswered_question_ids=answered["unanswered_question_ids"])
             else:
                 def record_attempt(attempt):
                     entry['attempts'].append(str(attempt.resolve()))
@@ -152,7 +205,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                     read_json=lambda path: json.loads(path.read_text(encoding='utf-8')),
                     write_json=common.save_json, base_prompt=PROMPT)
                 entry.update(answers_path=str(result.resolve()), answers_sha256=common.digest(result))
-            if preflight(root, [value])[0] != snapshot:
+            if preflight(root, [value], answering, input_mode)[0] != snapshot:
                 raise ValueError("Inputs changed during inference")
             grading_dir = result.parent / "grades"
             evaluation_file = grading_dir / "evaluation.json"
@@ -167,7 +220,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             awarded, maximum = number(report["total_awarded_points"]), number(report["total_max_points"])
             if report.get("scope") != "full_exam" or maximum != number(snapshot["max_points"]) or awarded > maximum:
                 raise ValueError("Evaluation must cover the entire exam with valid points")
-            if preflight(root, [value])[0] != snapshot:
+            if preflight(root, [value], answering, input_mode)[0] != snapshot:
                 raise ValueError("Prepared solutions changed during grading")
             percentage = report["percentage"]
             entry.update(status="completed", evaluation_path=str(evaluation_file.resolve()),
@@ -175,6 +228,9 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                          max_points=float(maximum), percentage=percentage, provisional=report.get("provisional", False),
                          per_judge_percentage={m: r["percentage"] for m, r in report["per_judge"].items()},
                          judge_disagreement_flag=report["judge_disagreement_flag"],
+                         mc_exact_match=report.get("mc_exact_match") and {
+                             k: report["mc_exact_match"][k] for k in ("awarded_points", "max_points", "items", "per_judge")},
+                         percentage_mc_exact=report.get("percentage_mc_exact", percentage),
                          exam_percentage_difference=report["agreement"]["exam_percentage_difference"])
             entry.pop("error_type", None)
             common.save_json(result.parent / "exam_result.json", {**entry, "model": model, "batch_id": summary["batch_id"]})
@@ -201,6 +257,14 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             print(f"  {judge}: {score:.2f}%")
         if summary["judge_disagreement_exams"]:
             print(f"  Judges disagree (> threshold) on: {summary['judge_disagreement_exams']}")
+        exact = summary["mc_exact_match"]
+        if exact["items"]:
+            print(f"  MC exact match (judge-free): {exact['awarded_points']:g} / {exact['max_points']:g} points "
+                  f"({exact['percentage']:.2f}%) on {exact['items']} items in {exact['exams']} exams")
+            for judge, row in exact["per_judge"].items():
+                print(f"    {judge}: {row['mc_awarded_points']:g} MC points, {row['item_agreement_rate']:.1%} of items agree")
+        if summary["benchmark_score_mc_exact_percent"] is not None:
+            print(f"  Score with MC by exact match: {summary['benchmark_score_mc_exact_percent']:.2f}%")
     else:
         print("Benchmark incomplete: no final score until all exams have been graded.")
     print(f"Batch {summary['status']}; summary: {out / 'summary.json'}")
@@ -214,6 +278,11 @@ def main() -> int:
     parser.add_argument("--list-models", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--whole-exam-answers", action="store_true",
+                        help="Answer each exam in one request with all pages (original baseline) instead of per problem")
+    parser.add_argument("--answer-workers", type=int, default=4, help="Problems answered in parallel (default 4)")
+    parser.add_argument("--input", choices=["pages", "text", "text+figures"], default="pages",
+                        help="What each problem request shows: page images, the transcribed text, or text plus figure pages")
     parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
                         help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
     parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
@@ -234,6 +303,8 @@ def main() -> int:
         parser.error("--model is required (use --list-models to see eligible live deployments)")
     result = benchmark(args.benchmark_file.resolve(), model=args.model, settings=settings_from_args(args),
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
+                       answering="whole_exam" if args.whole_exam_answers else "per_problem",
+                       answer_workers=args.answer_workers, input_mode=args.input.replace("+", "_"),
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
                                          "split": not args.judge_whole_exam, "workers": args.judge_workers,

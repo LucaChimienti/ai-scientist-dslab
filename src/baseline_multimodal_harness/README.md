@@ -31,7 +31,8 @@ grading note and become derivation targets, so each judge grades with partial cr
 derived itself; parts worth at most one point without given steps are scored 0 or full
 marks. Each item carries `problem_id` from the dataset, which groups the per-problem judge
 requests. The script renders the exam pages into `data/items/<course>/<stem>/pages/` for
-image harnesses, checks that the PDF is the one the dataset was built from, and never
+image harnesses with a question-only page map per problem (`problem_pages.json`, used by
+per-problem answering), checks that the PDF is the one the dataset was built from, and never
 overwrites a published reference with different content without archiving it.
 `prepare_solutions.py` does not re-transcribe an exam published from the dataset unless
 `--force` is given.
@@ -41,9 +42,9 @@ overwrites a published reference with different content without archiving it.
 harness knows them. Multiple-choice answers are the selected option labels in lowercase as
 printed (`b`, `iii`), comma-separated when several are selected (`a,c`); a multi-select
 item scores only with the complete official set. `eval.grade_exam(answers, reference, out)`
-then grades it with both judges, whatever the harness. A harness that reads only the page
-images invents its own IDs (`1.1a` for `1a`); the judges match those by content, but the
-local exact MC check cannot, so give the model the dataset IDs where exact matching matters.
+then grades it with both judges, whatever the harness. A harness that is not told the IDs
+invents its own (`1.1a` for `1a`); the judges match those by content, but the local exact MC
+check cannot. The per-problem harness therefore lists the dataset IDs in every request.
 
 **Frozen inputs.** References, rubrics and page renders are built once and shared, not
 rebuilt per person. `export_benchmark.py` zips them (`data/benchmark_export.zip`: the
@@ -282,7 +283,51 @@ Temperature and token/time budgets use the same flags as preparation.
 
 Every exam is preflighted before any answering request: published solution hash,
 provenance, page count, consecutive numbering, and image hashes must match.
-Each request sends only that exam's PNGs in numeric order, all pages together,
+
+**Answering is per problem (default since 2026-11-07, `per_problem.py`).** Each problem
+is one request with the cover page and that problem's pages, from the page map
+`data/items/<course>/<stem>/problem_pages.json` (written by `prepare_from_dataset.py`;
+question-side only: titles, page numbers, part IDs, types, points). The prompt lists the
+problem's part IDs and types, and the answers must use exactly those, so answers carry
+the dataset IDs and the local MC check can compare them. Up to `--answer-workers`
+(default 4) problems run in parallel. HTTP 429/5xx are retried after 30, 60, 120 and
+240 s; timeouts, transport and format failures get up to 3 attempts, the later ones with
+a fixed note asking for exactly the listed entries. A problem that still fails is left
+unanswered: the judges award 0 for its parts, and the exam run's `provenance.json` and
+the batch summary list it (`failed_problems`, `unanswered_question_ids`), so a batch
+always reaches a final score unless no problem of an exam is answered. Why: whole-exam
+answering exceeded the endpoint's ~900 s limit (GLM 5.3 Flash, 16 pages, at high and at
+low effort) or its image limit (Mistral Small 3.2, 38 pages) on pilot exams. The page
+map locates each problem's heading in the dataset's page-marked transcript and spans
+the heading's page through the page where the next problem starts (563 of 563 problems
+in the 86 exams located; median 2 pages), plus the cover and the dataset's figure pages.
+Per-problem output: `<run_id>/problems/<problem>/<attempt>/` as below, then the merged
+`<run_id>/answers.json` and `provenance.json`. A resumed batch reuses completed problems.
+
+**Input modes (`--input`).** The same per-problem requests, answer instructions, JSON
+format, checks and judges serve three inputs, so scores differ only by what the model sees:
+
+| `--input` | the request shows | models | output folder |
+|---|---|---|---|
+| `pages` (default) | cover page + the problem's pages as images | multimodal | `<model>/` |
+| `text` | the problem as transcribed in dataset v1 (title, context, questions, options); figures not shown | any, text-only included | `<model>__text/` |
+| `text+figures` | the transcription + the exam pages holding the problem's figures (`figure_pages`) | multimodal | `<model>__text_figures/` |
+
+The transcription comes from the page map (map version m2), which carries only what a
+student sees. Text-only models in the registry: GLM 5.3, GLM 5.2, Nemotron 3 Super and
+gpt-oss-120b (`--reasoning-effort low|medium|high`). Example:
+
+```bash
+python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/openai/gpt-oss-120b --input text --reasoning-effort low
+python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/zai-org/GLM-5.3-Flash --input text+figures
+```
+
+`src/answer_exams.py` (prompt a1.1, short final answers for exact matching on dataset v0)
+is kept for the v0 results only; text benchmarks on v1 use `--input text` here.
+
+`--whole-exam-answers` keeps the original baseline: one request per exam with all
+pages, described next. Batches of the two modes have different fingerprints.
+Each whole-exam request sends only that exam's PNGs in numeric order, all pages together,
 with the existing baseline prompt. Solutions and rubrics are never included.
 Each exam is graded immediately after answering by two judges, DeepSeek V4.1
 Flash 1017 at `max` effort and GLM 5.3 at `low` effort (`JUDGE_EFFORT` in
@@ -408,6 +453,17 @@ flag can come from the judge or be added locally for free-response items with
 missing/inconsistent allocations or official grading notes; this never alters marks.
 `local_mc_check` records the exact-letter MC comparison and lists where it disagrees
 with the judge; it does not affect the score.
+
+**Judge-free MC baseline (exact match).** Beside the main score (both judges grade every
+item, MC included), every graded exam reports in the combined `grades/evaluation.json`:
+`mc_exact_match`, the MC points by exact comparison of the selected option set with the
+official set (no model), with each judge's MC points and the share of MC items on which
+the judge awarded exactly the exact-match points; and `percentage_mc_exact`, the exam
+percentage with MC scored by exact match and free response by the judges' mean. The batch
+`summary.json` sums both (`mc_exact_match`, `benchmark_score_mc_exact_percent`; exams
+without MC items keep their main percentage in the second score). The agreement rate is
+the evidence that the judges score MC reliably; free-response grading has no exact-match
+check. Exact matching needs the dataset's item IDs, which per-problem answering supplies.
 Extraction accuracy and judge decisions still need independent review.
 
 ## Offline checks

@@ -5,7 +5,8 @@ Usage:
 
 Contains, for every exam in data/prepared_solutions/benchmark_exams.txt: the reference
 (answers.json + provenance.json), each judge's rubric (rubrics/<judge>/answers.json + provenance.json)
-and the rendered exam pages (data/items/<course>/<stem>/pages/exam_pNN.png + exam_render.json),
+and the rendered exam pages (data/items/<course>/<stem>/pages/exam_pNN.png + exam_render.json)
+with the per-problem page map (data/items/<course>/<stem>/problem_pages.json),
 at their repository paths. Unzip at the repository root. Attempt folders (runs/, raw model
 output) are left out. Refuses to export an exam whose rubrics are missing, flagged or stale.
 The archive holds official solutions: share it privately only, never in a public place.
@@ -41,6 +42,8 @@ def exam_files(root: Path, value: str) -> list[Path]:
     folder = root / "data/items" / value
     common.verify_render(folder, "exam")
     files += [*exam_pages(folder, "exam"), folder / "pages/exam_render.json"]
+    if (folder / "problem_pages.json").exists():  # page map for per-problem answering
+        files.append(folder / "problem_pages.json")
     return files
 
 
