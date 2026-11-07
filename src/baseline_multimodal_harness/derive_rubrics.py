@@ -28,7 +28,13 @@ from baseline_multimodal_harness.text_llm import stream_json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
+from jsonschema import ValidationError
+
 DEFAULT_SETTINGS = dict(max_tokens=65536, temperature=0.0, timeout=180, max_seconds=1800)
+# Invalid content (steps not summing to the maximum, targets out of order, ...) is sent back with
+# the validation error for a corrected answer, at most this many times. Measured 2026-11-07 on the
+# 86 dataset exams: GLM 5.3 returned invalid content for ~10 % of exams on the first attempt.
+CORRECTIONS = 2
 
 
 def derivation_key(transcription_sha: str, model: str, settings: Settings) -> str:
@@ -93,11 +99,13 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
         print(f"  {model}: no targets; official rubric copied", flush=True)
         return {**entry, "status": "no_derivation_needed"}
     requested = settings
+    feedback: list[dict] = []
     while True:
         attempt = folder / "runs" / common.run_id()
         entry["attempt"] = str(attempt)
         print(f"  {model}: deriving {len(todo)} items ({settings.record(model)['effective_reasoning']})", flush=True)
         request = rubrics.build_request(transcription, model, settings.request_options(model))
+        request["messages"] += feedback
         try:
             rubric = stream_json(request, attempt,
                                  lambda value: rubrics.validate_rubric(rubrics.merge(transcription, value), transcription, exam_id=exam),
@@ -109,6 +117,17 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
                 entry["fallback_from"] = {"effort": settings.reasoning_effort, "error_type": type(exc).__name__,
                                           "attempt": str(attempt)}
                 settings = replace(settings, reasoning_effort=fallback_effort)
+                feedback = []
+                continue
+            invalid = isinstance(exc, (ValueError, ValidationError)) and not time_limited(exc)
+            if invalid and len(feedback) < 2 * CORRECTIONS:
+                print(f"  {model}: invalid derivation ({type(exc).__name__}); asking for a correction", flush=True)
+                response = attempt / "response.txt"
+                feedback += [{"role": "assistant", "content": response.read_text(encoding="utf-8") if response.exists() else ""},
+                             {"role": "user", "content": f"Your output is invalid: {exc}\nReturn the complete corrected "
+                              "JSON object for all targets, in the given order, with each target's question_id "
+                              "copied exactly and step points summing exactly to its max_points."}]
+                entry["corrections"] = len(feedback) // 2
                 continue
             failure = exc
             rubric = None
@@ -128,7 +147,8 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
         provenance.update(settings=settings.record(model), derivation_key=derivation_key(sha, model, settings),
                           requested_derivation_key=key, requested_settings=requested.record(model),
                           fallback_from=entry["fallback_from"])
-    publish(folder, rubric, {**provenance, "status": "completed", "run_path": str(attempt.resolve())})
+    publish(folder, rubric, {**provenance, "status": "completed", "run_path": str(attempt.resolve()),
+                             "corrections": entry.get("corrections", 0)})
     return {**entry, "status": "derived_after_fallback" if settings is not requested else "derived",
             "effective_reasoning": settings.record(model)["effective_reasoning"]}
 

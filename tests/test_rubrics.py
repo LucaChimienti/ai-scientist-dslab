@@ -156,7 +156,23 @@ class FallbackTests(unittest.TestCase):
             with patch.object(derive_rubrics, 'stream_json', side_effect=invalid), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(derive_rubrics.derive('PhysikI/abc', DEEPSEEK, high, root=root, force=True,
                                                        fallback_effort='5')['status'], 'failed')
-                self.assertEqual(len(efforts), 1)  # invalid content is not retried
+                self.assertEqual(len(efforts), 1 + derive_rubrics.CORRECTIONS)  # corrections only, no effort fallback
+            requests = []
+            def corrected(request, out, validate, **kw):
+                requests.append(request['messages'])
+                if len(requests) == 1:
+                    out.mkdir(parents=True)
+                    (out / 'response.txt').write_text('{"items": []}', encoding='utf-8')
+                    raise ValueError('2b: derived steps must sum to max_points 3')
+                return validate(deepcopy(good))
+            with patch.object(derive_rubrics, 'stream_json', side_effect=corrected), contextlib.redirect_stdout(io.StringIO()):
+                result = derive_rubrics.derive('PhysikI/abc', DEEPSEEK, high, root=root, force=True, fallback_effort='5')
+            self.assertEqual((result['status'], result['corrections']), ('derived', 1))
+            self.assertEqual([m['role'] for m in requests[1][-2:]], ['assistant', 'user'])
+            self.assertEqual(requests[1][-2]['content'], '{"items": []}')
+            self.assertIn('must sum to max_points 3', requests[1][-1]['content'])
+            prov = json.loads((rubrics.rubric_dir(path, DEEPSEEK) / 'provenance.json').read_text())
+            self.assertEqual(prov['corrections'], 1)
 
     def test_glm_retries_once_at_low(self):
         from baseline_multimodal_harness.models import GLM53
