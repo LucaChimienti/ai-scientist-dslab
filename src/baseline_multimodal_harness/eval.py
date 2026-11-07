@@ -44,7 +44,9 @@ DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam pe
 # grade. Rate-limited or 5xx requests are retried after these waits (seconds); invalid content
 # is sent back with the validation error for a corrected answer, at most CORRECTIONS times.
 TRANSIENT_WAITS = (30, 60, 120, 240)
-TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError"}
+# Text runs 2026-11-08 (four batches in parallel): a judge request queued by the endpoint got no
+# data for the 180 s read timeout (APITimeoutError); such requests are retried after the same waits.
+TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "APITimeoutError", "APIConnectionError"}
 CORRECTIONS = 2
 
 
