@@ -175,6 +175,33 @@ class WholeExamGradingTests(unittest.TestCase):
         self.assertEqual(exact['per_judge'][GLM53], {'mc_awarded_points': 6, 'item_agreement_rate': 7 / 8})
         self.assertAlmostEqual(summary['benchmark_score_mc_exact_percent'], 160 / 3)
 
+    def test_strict_score_and_batch_answering_metrics(self):
+        from decimal import Decimal
+        from baseline_multimodal_harness.run_benchmark import strict_percentage, update_score
+        results = {DEEPSEEK: judged(1), GLM53: judged(0)}
+        def fake(request, out, references, timeout, max_seconds):
+            return json.loads(json.dumps(results[request['model']]))
+        with patch.object(evaluation, 'evaluate', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
+        # Item 2 answered at fallback effort: judges gave 1 and 0, so the strict score drops by 0.5 / 2 points.
+        self.assertEqual(strict_percentage(report, ['2'], Decimal(2)), 50.0)
+        self.assertEqual(strict_percentage(report, [], Decimal(2)), 75.0)
+        record = lambda status, fallback, seconds: {'status': status, 'fallback': fallback, 'answer_seconds': seconds,
+                                                    'total_seconds': seconds or 900}
+        summary = {'exams': [
+            {'status': 'completed', 'percentage': 75.0, 'percentage_strict': 50.0,
+             'per_judge_percentage': {m: 75.0 for m in JUDGES},
+             'problem_records': [record('completed', False, 10), record('completed', True, 30)]},
+            {'status': 'completed', 'percentage': 25.0, 'percentage_strict': 25.0,
+             'per_judge_percentage': {m: 25.0 for m in JUDGES},
+             'problem_records': [record('completed', False, 20), record('failed', True, None)]}]}
+        update_score(summary)
+        answering = summary['answering']
+        self.assertEqual((answering['problems'], answering['answered'], answering['unanswered'], answering['fallback'],
+                          answering['fallback_answered'], answering['fallback_rate'], answering['answer_seconds_median'],
+                          answering['answer_seconds_max']), (4, 3, 1, 2, 1, 0.5, 20, 30))
+        self.assertEqual((summary['benchmark_score_percent'], summary['benchmark_score_strict_percent']), (50.0, 37.5))
+
     def test_changed_transcription_invalidates_rubrics(self):
         data = json.loads(self.solution.read_text())
         data['answers'][1]['answer'] = 'Changed'

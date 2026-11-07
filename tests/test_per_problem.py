@@ -150,6 +150,54 @@ class PerProblemTests(unittest.TestCase):
         self.assertNotIn("Federkonstante", prompt)
         self.assertNotIn("{", prompt.split("Return one JSON")[0].replace("{problem", ""))  # placeholders filled
 
+    def test_time_limit_retries_once_at_low_effort_then_scores_zero(self):
+        self.write_map()
+        calls = {"1": [], "2": []}
+        def fake(folder, pages, out, *, model, settings, validator, prompt, page_labels, require_pages):
+            key = "1" if "Problem 1 " in prompt else "2"
+            calls[key].append(settings.record(model)["effective_reasoning"])
+            out.mkdir(parents=True)
+            (out / "provenance.json").write_text(json.dumps({"status": "running", "elapsed_seconds": 12.5}))
+            if len(calls[key]) == 1 or key == "2":
+                raise TimeoutError("Overall streaming time budget exceeded")
+            value = {"answers": [{"question_id": "1a", "type": "multiple_choice", "answer": "b"},
+                                 {"question_id": "1b", "type": "free_response", "answer": "x"}]}
+            (out / "answers.json").write_text(json.dumps(value))
+            (out / "provenance.json").write_text(json.dumps({"status": "completed", "elapsed_seconds": 40.0}))
+            return out / "answers.json"
+        run = Path(self.tmp.name) / "run"
+        with patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            per_problem.answer_exam(self.folder, REFERENCES, run, model=MODEL, settings=per_problem.Settings())
+        self.assertEqual(calls, {"1": ["high", "low"], "2": ["high", "low"]})  # one fallback each, no more
+        provenance = json.loads((run / "provenance.json").read_text())
+        first, second = provenance["problems"]
+        self.assertEqual((first["status"], first["effort"], first["fallback"]["from_effort"], first["answer_seconds"]),
+                         ("completed", "low", "high", 40.0))
+        self.assertEqual((second["status"], second["error_type"]), ("failed", "TimeoutError"))
+        self.assertEqual(provenance["fallback_question_ids"], ["1a", "1b"])  # answered at fallback effort
+        self.assertEqual(provenance["fallback_problems"], ["1", "2"])
+        timing = provenance["timing"]
+        self.assertEqual((timing["answered"], timing["unanswered"], timing["fallback"], timing["fallback_answered"],
+                          timing["answer_seconds_median"]), (1, 1, 2, 1, 40.0))
+        with patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            per_problem.answer_exam(self.folder, REFERENCES, run, model=MODEL, settings=per_problem.Settings())
+        again = json.loads((run / "provenance.json").read_text())["problems"][0]
+        self.assertEqual((again["reused"], again["effort"], again["answer_seconds"]), (True, "low", 40.0))  # record kept
+
+    def test_without_effort_control_a_time_limit_uses_the_normal_attempts(self):
+        self.write_map()
+        problem = json.loads(per_problem.map_path(self.folder).read_text())["problems"][1]
+        calls = []
+        def fake(folder, pages, out, *, model, settings, validator, prompt, page_labels, require_pages):
+            calls.append(settings.reasoning_effort)
+            raise TimeoutError("Overall streaming time budget exceeded")
+        with patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            result = per_problem.answer_problem(self.folder, problem, Path(self.tmp.name) / "m",
+                                                model="RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+                                                settings=per_problem.Settings())
+        self.assertEqual((result["status"], result["fallback"], len(calls)), ("failed", None, per_problem.MAX_ATTEMPTS))
+        self.assertEqual(set(calls), {"default"})
+
     def test_map_must_match_reference_ids(self):
         self.write_map()
         with self.assertRaises(ValueError):

@@ -291,11 +291,26 @@ question-side only: titles, page numbers, part IDs, types, points). The prompt l
 problem's part IDs and types, and the answers must use exactly those, so answers carry
 the dataset IDs and the local MC check can compare them. Up to `--answer-workers`
 (default 4) problems run in parallel. HTTP 429/5xx are retried after 30, 60, 120 and
-240 s; timeouts, transport and format failures get up to 3 attempts, the later ones with
-a fixed note asking for exactly the listed entries. A problem that still fails is left
-unanswered: the judges award 0 for its parts, and the exam run's `provenance.json` and
-the batch summary list it (`failed_problems`, `unanswered_question_ids`), so a batch
-always reaches a final score unless no problem of an exam is answered. Why: whole-exam
+240 s. A time or token limit (the endpoint's ~900 s cut-off, the time budget, or output
+cut at `--max-tokens`) is retried once at reasoning effort low when the model has an
+effort control (GLM 5.3 Flash, DeepSeek, Qwen 3.8, gpt-oss; `models.lower_effort`); if
+that also hits a limit, the problem is left unanswered. `--no-effort-fallback` turns this
+off. Models without an effort control, and format or transport failures, get up to 3
+attempts, the later ones with a fixed note asking for exactly the listed entries. An
+unanswered problem scores 0 (the judges award 0 for its parts), and the exam run's
+`provenance.json` and the batch summary list it (`failed_problems`,
+`unanswered_question_ids`), so a batch always reaches a final score unless no problem of
+an exam is answered.
+
+**Answering metrics.** Every problem records the effort that produced its answer, whether
+it fell back (`fallback`: from which effort, after which error), the answer time of the
+successful request (`answer_seconds`), the total time including failed attempts and waits
+(`total_seconds`) and its attempt count (exam `provenance.json`, `problems`; also
+`problems/<problem>/problem.json`). The exam run and each batch exam entry summarise them
+(`timing`/`answering`: answered, unanswered, fallback, median/p90/max answer seconds), and
+the batch `summary.json` aggregates over all problems (`answering`, with `fallback_rate`).
+Beside the main score the batch reports a strict score (`benchmark_score_strict_percent`)
+in which the parts of problems answered only at fallback effort count as 0. Why: whole-exam
 answering exceeded the endpoint's ~900 s limit (GLM 5.3 Flash, 16 pages, at high and at
 low effort) or its image limit (Mistral Small 3.2, 38 pages) on pilot exams. The page
 map locates each problem's heading in the dataset's page-marked transcript and spans

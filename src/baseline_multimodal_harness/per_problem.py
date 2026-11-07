@@ -8,10 +8,15 @@ problem as transcribed in the dataset (context, questions, options, figure pages
   text_figures  the transcribed problem + the exam pages holding its figures (multimodal models)
 All modes share the answer instructions, the JSON answer format and the checks, so their scores
 differ only by input. Each problem is a separate run_pngs request, several at a time, and must
-answer exactly the listed IDs with the listed types, so answers carry the dataset's IDs. Rate
-limits and server errors are retried after waits; timeouts, transport and format failures get up
-to MAX_ATTEMPTS attempts. A problem that still fails is left unanswered (the judges award 0 for its
-parts) and recorded in provenance.json.
+answer exactly the listed IDs with the listed types, so answers carry the dataset's IDs.
+
+Failures: rate limits and server errors are retried after waits. A time or token limit (the
+endpoint's ~900 s cut-off, our time budget, or output cut at max_tokens) is retried once at
+reasoning effort low when the model has an effort control (models.lower_effort); if that also hits
+a limit, the problem is left unanswered. Models without an effort control, and format or transport
+failures, get up to MAX_ATTEMPTS attempts. An unanswered problem scores 0 (the judges award 0 for its
+parts) and is recorded. Every problem records the effort that produced its answer, its answer time
+and its total time, so a batch can report the fallback rate and a strict score without fallbacks.
 
 Output of one exam run: problems/<problem>/<attempt>/ (as run_pngs writes it), the merged
 answers.json and provenance.json. Completed problems in the same run folder are reused on resume.
@@ -23,13 +28,14 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import statistics
 import time
 
 from jsonschema import ValidationError
 
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import exam_pages, run_pngs, validate_answers, write_json
-from baseline_multimodal_harness.models import Settings
+from baseline_multimodal_harness.models import Settings, lower_effort
 from baseline_multimodal_harness.recovery import retryable_api_error
 
 INPUT_MODES = ("pages", "text", "text_figures")
@@ -69,7 +75,8 @@ with its listed type, as one valid JSON object. Double every LaTeX backslash ins
 """
 MAX_ATTEMPTS = 3
 TRANSIENT_WAITS = (30, 60, 120, 240)  # seconds, for HTTP 429 and 5xx; not counted as attempts
-POLICY = {"version": 1, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
+POLICY = {"version": 2, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
+          "time_limit": "one retry at reasoning effort low when the model has an effort control, else attempts",
           "failed_problem": "left unanswered; the judges award 0 for its parts"}
 
 
@@ -128,6 +135,23 @@ def problem_validator(problem: dict):
     return validate
 
 
+def attempt_seconds(attempt: Path) -> float | None:
+    try:
+        return json.loads((attempt / "provenance.json").read_text(encoding="utf-8")).get("elapsed_seconds")
+    except (OSError, ValueError):
+        return None
+
+
+def time_limited(exc: Exception, elapsed: float | None, settings: Settings) -> bool:
+    """The endpoint cut-off, our time budget, or output cut at max_tokens; not invalid content."""
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == "APITimeoutError":
+        return True
+    if isinstance(exc, ValueError) and str(exc).startswith("Incomplete response"):
+        return True
+    # The endpoint's ~900 s cut-off arrives as a dropped connection; a quick drop is transport.
+    return type(exc).__name__ == "APIConnectionError" and (elapsed or 0) >= settings.max_seconds / 2
+
+
 def completed_attempt(base: Path, validate) -> Path | None:
     for path in sorted(base.glob("*/answers.json")):
         try:
@@ -140,26 +164,36 @@ def completed_attempt(base: Path, validate) -> Path | None:
 
 
 def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, settings: Settings,
-                   mode: str = "pages") -> dict:
-    """One problem's answers, or a failure record; reuses a completed attempt in `base`."""
+                   mode: str = "pages", effort_fallback: bool = True) -> dict:
+    """One problem's answers, or a failure record, with its timing and the effort that answered it."""
     validate = problem_validator(problem)
     previous = completed_attempt(base, validate)
     if previous:
-        return {"status": "completed", "reused": True, "attempts": [str(previous.parent)],
+        record = json.loads((base / "problem.json").read_text(encoding="utf-8")) if (base / "problem.json").exists() else {}
+        return {**record, "status": "completed", "reused": True,
                 "answers": json.loads(previous.read_text(encoding="utf-8"))["answers"]}
     pages = exam_pages(folder)
     shown = {"pages": problem["pages"], "text": [], "text_figures": problem.get("figure_pages", [])}[mode]
     chosen = [pages[n - 1] for n in shown]
     labels = [f"Exam page {n}/{len(pages)}" for n in shown]
     prompt, waits, failures, attempts = problem_prompt(problem, mode), list(TRANSIENT_WAITS), 0, []
+    fallback = lower_effort(model, settings) if effort_fallback else None
+    current, fell_back, started = settings, None, time.monotonic()
+    def outcome(status: str, **extra) -> dict:
+        record = {"status": status, "effort": current.record(model)["effective_reasoning"],
+                  "fallback": fell_back, "attempt_count": len(attempts), "attempts": attempts,
+                  "total_seconds": round(time.monotonic() - started, 2), **extra}
+        base.mkdir(parents=True, exist_ok=True)
+        write_json(base / "problem.json", record)
+        return record
     while True:
         attempt = base / common.run_id()
         attempts.append(str(attempt))
         try:
-            result = run_pngs(folder, chosen, attempt, model=model, settings=settings, validator=validate,
+            result = run_pngs(folder, chosen, attempt, model=model, settings=current, validator=validate,
                               prompt=prompt + (RETRY_NOTE if failures else ""), page_labels=labels,
                               require_pages=mode == "pages")
-            return {"status": "completed", "attempts": attempts,
+            return {**outcome("completed", answer_seconds=attempt_seconds(attempt)),
                     "answers": json.loads(result.read_text(encoding="utf-8"))["answers"]}
         except Exception as exc:
             status = getattr(exc, "status_code", None)
@@ -168,15 +202,38 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
                 print(f"  Problem {problem['problem_id']}: HTTP {status}; retrying in {wait} s", flush=True)
                 time.sleep(wait)
                 continue
+            if fallback and time_limited(exc, attempt_seconds(attempt), current):
+                if fell_back:
+                    print(f"  Problem {problem['problem_id']}: {type(exc).__name__} at low effort; left unanswered", flush=True)
+                    return outcome("failed", error_type=type(exc).__name__)
+                fell_back = {"from_effort": current.record(model)["effective_reasoning"],
+                             "error_type": type(exc).__name__, "attempt": str(attempt)}
+                current = fallback
+                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying at reasoning effort low", flush=True)
+                continue
             failures += 1
             if failures >= MAX_ATTEMPTS or not (isinstance(exc, (ValueError, ValidationError)) or retryable_api_error(exc)):
                 print(f"  Problem {problem['problem_id']}: failed ({type(exc).__name__}); left unanswered", flush=True)
-                return {"status": "failed", "error_type": type(exc).__name__, "attempts": attempts}
+                return outcome("failed", error_type=type(exc).__name__)
             print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; attempt {failures + 1}/{MAX_ATTEMPTS}", flush=True)
 
 
+def timing_summary(records: list[dict]) -> dict:
+    """Answer times of the answered problems and fallback/failure counts of one exam or batch."""
+    times = sorted(r["answer_seconds"] for r in records if r.get("status") == "completed" and r.get("answer_seconds") is not None)
+    return {"problems": len(records), "answered": sum(r.get("status") == "completed" for r in records),
+            "unanswered": sum(r.get("status") != "completed" for r in records),
+            "fallback": sum(bool(r.get("fallback")) for r in records),
+            "fallback_answered": sum(bool(r.get("fallback")) and r.get("status") == "completed" for r in records),
+            "answer_seconds_median": statistics.median(times) if times else None,
+            "answer_seconds_p90": times[min(len(times) - 1, int(0.9 * len(times)))] if times else None,
+            "answer_seconds_max": times[-1] if times else None,
+            "answer_seconds_total": round(sum(times), 2),
+            "total_seconds_sum": round(sum(r.get("total_seconds") or 0 for r in records), 2)}
+
+
 def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: str, settings: Settings,
-                workers: int = 4, mode: str = "pages") -> Path:
+                workers: int = 4, mode: str = "pages", effort_fallback: bool = True) -> Path:
     """Answer every problem (`workers` at a time) and merge into run_dir/answers.json."""
     if mode not in INPUT_MODES:
         raise ValueError(f"Unknown input mode: {mode}")
@@ -186,25 +243,31 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
         raise ValueError("Problem IDs collide as folder names")
     settings.request_options(model)
     run_dir.mkdir(parents=True, exist_ok=True)
-    started = datetime.now(timezone.utc).isoformat()
+    started, clock = datetime.now(timezone.utc).isoformat(), time.monotonic()
     def one(item):
         problem, name = item
         shown = {"pages": problem["pages"], "text": [], "text_figures": problem.get("figure_pages", [])}[mode]
         print(f"  Problem {problem['problem_id']}: {len(problem['parts'])} parts, pages {shown}", flush=True)
-        return answer_problem(folder, problem, run_dir / "problems" / name, model=model, settings=settings, mode=mode)
+        return answer_problem(folder, problem, run_dir / "problems" / name, model=model, settings=settings,
+                              mode=mode, effort_fallback=effort_fallback)
     with ThreadPoolExecutor(max(1, min(workers, len(names)))) as pool:
         results = list(pool.map(one, zip(page_map["problems"], names)))
     answers = [a for r in results if r["status"] == "completed" for a in r["answers"]]
     failed = [p for p, r in zip(page_map["problems"], results) if r["status"] != "completed"]
+    records = [{"problem_id": p["problem_id"], "pages": p["pages"],
+                "question_ids": [part["question_id"] for part in p["parts"]],
+                **{k: v for k, v in r.items() if k != "answers"}} for p, r in zip(page_map["problems"], results)]
     provenance = {"run_id": run_dir.name, "mode": "per_problem", "input": mode, "requested_model": model,
-                  "settings": settings.record(model), "policy": POLICY, "started_utc": started,
-                  "finished_utc": datetime.now(timezone.utc).isoformat(),
-                  "page_map_sha256": common.digest(map_path(folder)),
-                  "problems": [{"problem_id": p["problem_id"], "pages": p["pages"],
-                                **{k: v for k, v in r.items() if k != "answers"}}
-                               for p, r in zip(page_map["problems"], results)],
+                  "settings": settings.record(model), "effort_fallback": effort_fallback, "policy": POLICY,
+                  "started_utc": started, "finished_utc": datetime.now(timezone.utc).isoformat(),
+                  "wall_seconds": round(time.monotonic() - clock, 2),
+                  "page_map_sha256": common.digest(map_path(folder)), "problems": records,
+                  "timing": timing_summary(records),
                   "failed_problems": [p["problem_id"] for p in failed],
                   "unanswered_question_ids": [part["question_id"] for p in failed for part in p["parts"]],
+                  "fallback_problems": [r["problem_id"] for r in records if r.get("fallback")],
+                  "fallback_question_ids": [q for r in records if r.get("fallback") and r["status"] == "completed"
+                                            for q in r["question_ids"]],
                   "answer_count": len(answers)}
     if not answers:
         write_json(run_dir / "provenance.json", {**provenance, "status": "failed"})
@@ -213,6 +276,8 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
     validate_answers(value)
     write_json(run_dir / "answers.json", value)
     write_json(run_dir / "provenance.json", {**provenance, "status": "completed"})
-    print(f"Saved {len(answers)} answers from {len(results) - len(failed)}/{len(results)} problems: "
+    timing = provenance["timing"]
+    print(f"Saved {len(answers)} answers from {timing['answered']}/{timing['problems']} problems "
+          f"({timing['fallback']} at fallback effort; median {timing['answer_seconds_median'] or 0:.0f} s per problem): "
           f"{run_dir / 'answers.json'}", flush=True)
     return run_dir / "answers.json"

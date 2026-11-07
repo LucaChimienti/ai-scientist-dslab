@@ -4,7 +4,7 @@ Sources: docs.cscs.ch/services/inference/api/, the Qwen/Gemma/Mistral model
 cards, and docs.z.ai/guides/vlm/glm-5.3-flash. Listed capability does not imply
 current availability. Add new deployments explicitly after reviewing modalities.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 
 from swissai import client
@@ -162,6 +162,21 @@ class Settings:
         elif kind == "toggle":
             effective = self.thinking if self.thinking != "auto" else "provider_default"
         return {**asdict(self), "effective_reasoning": effective, "request_options": options}
+
+
+LOW_EFFORT_KINDS = {"glm_effort", "deepseek_effort", "qwen_effort", "openai_effort"}
+
+
+def lower_effort(model: str, settings: "Settings") -> "Settings | None":
+    """The same settings at reasoning effort low, for a retry after a time or token limit;
+    None when the model has no effort control, thinking is off, or the effort is already low."""
+    if MODEL_KINDS[model] not in LOW_EFFORT_KINDS or settings.thinking == "off":
+        return None
+    effective = settings.record(model)["effective_reasoning"]
+    if settings.reasoning_effort == "low" or effective == "low" or (
+            settings.reasoning_effort.isdigit() and int(settings.reasoning_effort) <= DEEPSEEK_EFFORT["low"]):
+        return None
+    return replace(settings, reasoning_effort="low")
 
 
 def effort_arg(value: str) -> str:

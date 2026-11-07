@@ -22,7 +22,7 @@ from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, PROMPT, exam_pages, run_pngs, validate_answers
 from baseline_multimodal_harness.models import (Settings, add_generation_args, available_models, effort_arg,
-                                                 require_known, require_multimodal, settings_from_args)
+                                                 lower_effort, require_known, require_multimodal, settings_from_args)
 from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
@@ -111,11 +111,31 @@ def update_score(summary: dict) -> None:
     summary["benchmark_score_mc_exact_percent"] = float(
         sum(Decimal(str(e["percentage_mc_exact"])) for e in completed) / len(completed)) \
         if full and completed and all("percentage_mc_exact" in e for e in completed) else None
+    # Per-problem answering: answer times, fallbacks to low effort, unanswered problems, and the
+    # strict score (problems answered only at fallback effort counted as 0).
+    records = [r for e in summary["exams"] for r in e.get("problem_records", [])]
+    summary["answering"] = {**per_problem.timing_summary(records),
+                            "fallback_rate": sum(bool(r.get("fallback")) for r in records) / len(records)} if records else None
+    summary["benchmark_score_strict_percent"] = float(
+        sum(Decimal(str(e["percentage_strict"])) for e in completed) / len(completed)) \
+        if full and completed and all("percentage_strict" in e for e in completed) else None
+
+
+def strict_percentage(report: dict, fallback_ids: list[str], maximum: Decimal) -> float:
+    """Exam percentage with the parts answered only at fallback effort counted as 0 (mean over judges)."""
+    if not fallback_ids:
+        return report["percentage"]
+    ids, removed = set(fallback_ids), Decimal(0)
+    for judge in report["per_judge"].values():
+        grades = json.loads(Path(judge["evaluation_path"]).read_text(encoding="utf-8"))["grades"]
+        removed += sum((number(g["awarded_points"]) for g in grades if g["rubric_item"] in ids), Decimal(0))
+    return report["percentage"] - float(removed / len(report["per_judge"]) / maximum * 100)
 
 
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
               dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None,
-              answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages") -> dict:
+              answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages",
+              effort_fallback: bool = True) -> dict:
     if answering not in ANSWERING or answer_workers < 1 or input_mode not in per_problem.INPUT_MODES:
         raise ValueError("Invalid answering mode, input mode or worker count")
     if answering == "whole_exam" and input_mode != "pages":
@@ -132,6 +152,8 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     fingerprint = {"mode": "scored_multimodal_batch_v5_two_judges", "answering": answering, "model": model,
                    **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
                    "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
+                   **({} if whole else {"fallback_settings": (lambda s: s and s.record(model))(
+                       lower_effort(model, settings) if effort_fallback else None)}),
                    "settings": settings.record(model), "manifest_ids": ids,
                    "prompt_sha256": common.object_hash(PROMPT if whole else per_problem.prompt_template(input_mode)),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,
@@ -186,11 +208,17 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 common.save_json(out / "summary.json", summary)
                 references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
                 result = per_problem.answer_exam(folder, references, run_dir, model=model, settings=settings,
-                                                 workers=answer_workers, mode=input_mode)
+                                                 workers=answer_workers, mode=input_mode, effort_fallback=effort_fallback)
                 answered = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
                 entry.update(answers_path=str(result.resolve()), answers_sha256=common.digest(result),
                              failed_problems=answered["failed_problems"],
-                             unanswered_question_ids=answered["unanswered_question_ids"])
+                             unanswered_question_ids=answered["unanswered_question_ids"],
+                             fallback_problems=answered["fallback_problems"],
+                             fallback_question_ids=answered["fallback_question_ids"],
+                             answering=answered["timing"], answer_wall_seconds=answered["wall_seconds"],
+                             problem_records=[{k: r.get(k) for k in ("problem_id", "status", "effort", "answer_seconds",
+                                                                      "total_seconds", "attempt_count")}
+                                              | {"fallback": bool(r.get("fallback"))} for r in answered["problems"]])
             else:
                 def record_attempt(attempt):
                     entry['attempts'].append(str(attempt.resolve()))
@@ -231,6 +259,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                          mc_exact_match=report.get("mc_exact_match") and {
                              k: report["mc_exact_match"][k] for k in ("awarded_points", "max_points", "items", "per_judge")},
                          percentage_mc_exact=report.get("percentage_mc_exact", percentage),
+                         percentage_strict=strict_percentage(report, entry.get("fallback_question_ids", []), maximum),
                          exam_percentage_difference=report["agreement"]["exam_percentage_difference"])
             entry.pop("error_type", None)
             common.save_json(result.parent / "exam_result.json", {**entry, "model": model, "batch_id": summary["batch_id"]})
@@ -265,8 +294,16 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 print(f"    {judge}: {row['mc_awarded_points']:g} MC points, {row['item_agreement_rate']:.1%} of items agree")
         if summary["benchmark_score_mc_exact_percent"] is not None:
             print(f"  Score with MC by exact match: {summary['benchmark_score_mc_exact_percent']:.2f}%")
+        if summary["benchmark_score_strict_percent"] is not None:
+            print(f"  Strict score (fallback-effort problems as 0): {summary['benchmark_score_strict_percent']:.2f}%")
     else:
         print("Benchmark incomplete: no final score until all exams have been graded.")
+    if summary["answering"]:
+        a = summary["answering"]
+        print(f"Answering: {a['answered']}/{a['problems']} problems answered, {a['fallback']} fell back to low effort "
+              f"({a['fallback_rate']:.1%}, {a['fallback_answered']} answered there), {a['unanswered']} unanswered; "
+              f"seconds per answered problem: median {a['answer_seconds_median'] or 0:.0f}, "
+              f"p90 {a['answer_seconds_p90'] or 0:.0f}, max {a['answer_seconds_max'] or 0:.0f}")
     print(f"Batch {summary['status']}; summary: {out / 'summary.json'}")
     return summary
 
@@ -281,6 +318,8 @@ def main() -> int:
     parser.add_argument("--whole-exam-answers", action="store_true",
                         help="Answer each exam in one request with all pages (original baseline) instead of per problem")
     parser.add_argument("--answer-workers", type=int, default=4, help="Problems answered in parallel (default 4)")
+    parser.add_argument("--no-effort-fallback", action="store_true",
+                        help="Do not retry a problem at reasoning effort low after a time or token limit")
     parser.add_argument("--input", choices=["pages", "text", "text+figures"], default="pages",
                         help="What each problem request shows: page images, the transcribed text, or text plus figure pages")
     parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
@@ -305,6 +344,7 @@ def main() -> int:
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
                        answering="whole_exam" if args.whole_exam_answers else "per_problem",
                        answer_workers=args.answer_workers, input_mode=args.input.replace("+", "_"),
+                       effort_fallback=not args.no_effort_fallback,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
                                          "split": not args.judge_whole_exam, "workers": args.judge_workers,
