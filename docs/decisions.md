@@ -102,6 +102,35 @@ Format: date — decision / question — status.
     (re-probe before use). Page-image harnesses invent item IDs (`1.1a` for `1a`), so the local MC
     check misses them while the judges match by content; harnesses that should be exact-match
     checkable need the dataset IDs. Windows needs `LongPathsEnabled` (run paths > 260 characters).
+  - Decided 2026-11-07 (Luca): **answer one problem per request** in every harness ("we answer problem
+    by problem"), as the v0 text runner did. Reason: whole-exam answering (all pages in one request)
+    did not fit the endpoint: GLM 5.3 Flash never finished PhysikI/f93frali (16 pages) within ~900 s at
+    high or low effort, and Mistral Small 3.2 got HTTP 400 on PhysikIII/807nu3no (38 page images).
+    `per_problem.py`: each request shows one problem and lists its part IDs and types; answers must use
+    exactly those IDs (so exact matching works). 429/5xx retried after 30–240 s, other failures up to 3
+    attempts; a problem that still fails is left unanswered and scores 0, so a batch always gets a score.
+    Page map `problem_pages.json` per exam (from the dataset's page-marked transcript and TOC headings;
+    563/563 problems located, median 2 pages + cover + figure pages). `--whole-exam-answers` keeps the
+    original baseline.
+  - Decided 2026-11-07 (Luca): **text-only and text+figures inputs** through the same per-problem
+    harness (`run_benchmark.py --input text | text+figures`, default `pages`): same answer format,
+    instructions, checks and judges, so the three modes differ only by input. The problem text is the
+    dataset v1 transcription (question side only) stored in the page map (version m2). Text-only models
+    added to the registry: GLM 5.2, Nemotron 3 Super, gpt-oss-120b. The v0 runner `src/answer_exams.py`
+    (short final answers for exact matching) stays for the v0 results only, since the judges need
+    worked answers.
+  - Decided 2026-11-07 (Luca): **judge-free MC baseline**. Every graded exam and batch also reports the
+    MC score by exact match (`mc_exact_match`), each judge's MC points and per-item agreement with it,
+    and a second score with MC by exact match and free response by the judges (`percentage_mc_exact`).
+    The main score stays judges-only. Covers MC only (~19 % of v1 parts); free-response grading still
+    needs its own validation.
+  - Per-problem pilot (GLM 5.3 Flash, page images, default high effort; stopped by Luca after 3 exams
+    since the remaining 2 had passed the same steps before): PhysikII/2uzq4bhp 95.0 % (8/8 problems),
+    PhysikIII/807nu3no 88.1 % (14/14, the 38-page exam), PhysikI/f93frali 81.3 % (4/5 problems; Aufgabe
+    4 hit the token cap, then the time limit twice, and scored 0). Judges within 0.9 points on all three.
+    Exact match on 2uzq4bhp: 8/10 MC points, both judges agree on 10/10 items. Smoke tests on
+    PhysikIII/bzidfxle completed with a final batch score: `--input text` with gpt-oss-120b (low) 97.0 %,
+    `--input text+figures` with Mistral Small 3.2 69.5 %.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
