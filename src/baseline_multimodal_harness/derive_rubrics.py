@@ -24,7 +24,7 @@ from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.models import RUBRIC_MODELS, MODEL_KINDS, Settings, available_models, effort_arg
 from baseline_multimodal_harness import rubrics
-from baseline_multimodal_harness.text_llm import stream_json
+from baseline_multimodal_harness.text_llm import stream_json, time_limited
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -63,14 +63,6 @@ def publish(folder: Path, rubric: dict, provenance: dict) -> None:
     common.save_json(target, rubric)
     common.save_json(folder / "provenance.json", {**provenance, "rubric_sha256": common.digest(target)})
     (folder / "human_review.json").unlink(missing_ok=True)
-
-
-def time_limited(exc: Exception) -> bool:
-    """Endpoint cut-offs and our own time budget, not invalid content."""
-    if isinstance(exc, TimeoutError) or type(exc).__name__ in {"APITimeoutError", "APIConnectionError"}:
-        return True
-    return isinstance(exc, ValueError) and (str(exc).startswith("Incomplete response")
-                                           or type(exc).__name__ == "JSONDecodeError")
 
 
 def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, force: bool = False,

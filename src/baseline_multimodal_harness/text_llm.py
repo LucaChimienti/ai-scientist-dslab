@@ -10,6 +10,14 @@ from baseline_multimodal_harness.baseline_png_harness import write_json
 from baseline_multimodal_harness.recovery import parse_json_response
 
 
+def time_limited(exc: Exception) -> bool:
+    """Endpoint cut-offs and our own time budget, not invalid content."""
+    if isinstance(exc, TimeoutError) or type(exc).__name__ in {"APITimeoutError", "APIConnectionError"}:
+        return True
+    return isinstance(exc, ValueError) and (str(exc).startswith("Incomplete response")
+                                           or type(exc).__name__ == "JSONDecodeError")
+
+
 def stream_json(request: dict, out: Path, validate: Callable[[dict], dict], *,
                 timeout: float, max_seconds: float) -> dict:
     """Stream, parse (only invalid-escape repair), validate; raise on any failure."""

@@ -16,11 +16,13 @@ DISAGREEMENT_FLAG_POINTS. The local exact MC comparison is saved as a diagnostic
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
 import sys
+import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -29,13 +31,21 @@ from swissai import ROOT
 from baseline_multimodal_harness.baseline_png_harness import validate_answers, write_json
 from baseline_multimodal_harness.eval_helpers.check_mc import compare, load, solution_for_exam, answer_for_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import (
-    JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE, RESULT_SCHEMA, build_request, check_grades, evaluate, judge_settings, number,
-    problem_groups, validate_result)
+    GRADE_FIELDS, JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE, RESULT_FIELDS, RESULT_SCHEMA, build_request, check_grades,
+    evaluate, judge_settings, number, problem_groups, validate_result)
 from baseline_multimodal_harness.models import Settings, effort_arg
 from baseline_multimodal_harness.output_paths import benchmark_root, exam_runs, exam_id_from_folder, model_slug
 from baseline_multimodal_harness import rubrics
+from baseline_multimodal_harness.text_llm import time_limited
 
 DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam percentages
+# Pilot 2026-11-07: with both judges grading problems in parallel the endpoint answered some
+# requests with HTTP 429 at once, and GLM 5.3 (low) occasionally added a stray field to one
+# grade. Rate-limited or 5xx requests are retried after these waits (seconds); invalid content
+# is sent back with the validation error for a corrected answer, at most CORRECTIONS times.
+TRANSIENT_WAITS = (30, 60, 120, 240)
+TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError"}
+CORRECTIONS = 2
 
 
 def exam_label(solution_path: Path) -> str:
@@ -90,16 +100,36 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
         return check_grades(json.loads(grade_file.read_text(encoding="utf-8")), references)
     part.mkdir(parents=True, exist_ok=True)
     save_json(part / "request.json", request)
-    attempt = part / "attempts" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    feedback, waits = [], list(TRANSIENT_WAITS)
     print(f"  {model}: grading {len(references)} items ({label})", flush=True)
-    result = evaluate(request, attempt, references, settings.timeout, settings.max_seconds)
+    while True:  # every attempt keeps its own folder with the exact request sent
+        attempt = part / "attempts" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        try:
+            result = evaluate({**request, "messages": request["messages"] + feedback}, attempt, references,
+                              settings.timeout, settings.max_seconds)
+            break
+        except Exception as exc:
+            if type(exc).__name__ in TRANSIENT_ERRORS and waits:
+                wait = waits.pop(0)
+                print(f"  {model}: {type(exc).__name__} ({label}); retrying in {wait} s", flush=True)
+                time.sleep(wait)
+                continue
+            if isinstance(exc, ValueError) and not time_limited(exc) and len(feedback) < 2 * CORRECTIONS:
+                print(f"  {model}: invalid grades ({label}); asking for a correction", flush=True)
+                response = attempt / "response.txt"
+                feedback += [{"role": "assistant", "content": response.read_text(encoding="utf-8") if response.exists() else ""},
+                             {"role": "user", "content": f"Your output is invalid: {exc}\nReturn the complete corrected JSON "
+                              f"object with exactly the keys {', '.join(RESULT_FIELDS)}, and one grade per rubric item in "
+                              f"the given order with exactly the fields {', '.join(GRADE_FIELDS)}."}]
+                continue
+            raise
     save_json(grade_file, result)
     return result
 
 
 def grade_with_judge(answer_path: Path, rubric_path: Path, transcription_path: Path, out: Path, model: str,
-                     settings: Settings, *, split: bool = True, dry_run: bool = False) -> dict:
-    """Whole exam in one request, or (split) one request per problem merged into one exam grade."""
+                     settings: Settings, *, split: bool = True, workers: int = 4, dry_run: bool = False) -> dict:
+    """Whole exam in one request, or (split) one request per problem, `workers` at a time, merged into one exam grade."""
     from baseline_multimodal_harness.batch_common import object_hash, save_json
 
     identity = exam_label(transcription_path)
@@ -129,10 +159,14 @@ def grade_with_judge(answer_path: Path, rubric_path: Path, transcription_path: P
     if not split:
         result = grade_request(parts[0][2], out, references, model, settings, "whole exam, one request")
     else:
-        grades, reasons = [], []
-        for pid, ids, request in parts:
+        def grade_problem(part):  # each problem writes only its own folder
+            pid, ids, request = part
             subset = [r for r in references if r["question_id"] in ids]
-            part = grade_request(request, out / "problems" / pid, subset, model, settings, f"problem {pid}")
+            return grade_request(request, out / "problems" / pid, subset, model, settings, f"problem {pid}")
+        with ThreadPoolExecutor(max(1, min(workers, len(parts)))) as pool:
+            graded = list(pool.map(grade_problem, parts))
+        grades, reasons = [], []
+        for (pid, _, _), part in zip(parts, graded):
             grades.extend(part["grades"])
             if part["human_review_reason"].strip():
                 reasons.append(f"[Problem {pid}] {part['human_review_reason'].strip()}")
@@ -177,26 +211,29 @@ def agreement(reports: dict[str, dict]) -> dict:
 def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tuple[str, ...] = JUDGES,
                glm_reasoning_effort: str = JUDGE_EFFORT["glm"], deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
                max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880,
-               split: bool = True, dry_run: bool = False) -> dict:
-    """Grade with every judge, then combine: mean of exam percentages plus agreement metrics."""
+               split: bool = True, workers: int = 4, dry_run: bool = False) -> dict:
+    """Grade with every judge (in parallel), then combine: mean of exam percentages plus agreement metrics."""
     from baseline_multimodal_harness.batch_common import save_json
 
     solutions, _ = load(solution_path)
     maximum = sum((number(s["max_points"]) for s in solutions.values()), Decimal(0))
     if maximum <= 0:
         raise ValueError("An exam needs positive maximum points to compute its percentage")
-    reports = {}
-    for model in judges:
+    def grade_judge(model: str) -> dict:  # each judge writes only its own folder
         settings = judge_settings(model, glm_reasoning_effort=glm_reasoning_effort,
                                   deepseek_reasoning_effort=deepseek_reasoning_effort, max_tokens=max_tokens,
                                   timeout=timeout, max_seconds=max_seconds)
-        report = grade_with_judge(answer_path, rubrics.rubric_path(solution_path, model), solution_path,
-                                  out / model_slug(model), model, settings, split=split, dry_run=dry_run)
-        if not dry_run and number(report["total_max_points"]) != maximum:
-            raise ValueError(f"{model}: graded maximum differs from official maximum")
-        reports[model] = report
+        return grade_with_judge(answer_path, rubrics.rubric_path(solution_path, model), solution_path,
+                                out / model_slug(model), model, settings, split=split, workers=workers, dry_run=dry_run)
     if dry_run:
+        for model in judges:
+            grade_judge(model)
         return {}
+    with ThreadPoolExecutor(len(judges)) as pool:
+        reports = dict(zip(judges, pool.map(grade_judge, judges)))
+    for model, report in reports.items():
+        if number(report["total_max_points"]) != maximum:
+            raise ValueError(f"{model}: graded maximum differs from official maximum")
     percentage = sum(r["percentage"] for r in reports.values()) / len(reports)
     combined = {"scope": "full_exam", "aggregation": "mean_of_judge_percentages", "percentage": percentage,
                 "total_max_points": float(maximum), "full_exam_max_points": float(maximum),
@@ -237,17 +274,19 @@ def main() -> int:
     p.add_argument("--max-seconds", type=float, default=880, help="Per judge; the endpoint ends requests at ~900 s")
     p.add_argument("--whole-exam", action="store_true",
                    help="One judge request per exam instead of one per problem (GLM 5.3 fits only at low effort)")
+    p.add_argument("--workers", type=int, default=4, help="Parallel problem requests per judge (judges also run in parallel)")
     p.add_argument("--resume", type=Path, help="Resume an evaluation run folder; reuse validated saved grades")
     p.add_argument("--dry-run", action="store_true", help="Validate inputs and print the judge requests; no API calls or writes")
     args = p.parse_args()
-    if min(args.max_tokens, args.timeout, args.max_seconds) <= 0:
+    if min(args.max_tokens, args.timeout, args.max_seconds, args.workers) <= 0:
         p.error("Token and time budgets must be positive")
     answer_path = (args.answers or answer_for_exam(args.exam_dir, args.answer_model)).resolve()
     solution_path = (args.solutions or solution_for_exam(args.exam_dir, args.answer_model)).resolve()
     print(f"Answers: {answer_path}\nTranscription: {solution_path}", flush=True)
     settings = dict(judges=tuple(args.judges), glm_reasoning_effort=args.glm_reasoning_effort,
                     deepseek_reasoning_effort=args.deepseek_reasoning_effort, split=not args.whole_exam,
-                    max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
+                    max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds,
+                    workers=args.workers)
     if args.dry_run:
         grade_exam(answer_path, solution_path, Path(), dry_run=True, **settings)
         return 0

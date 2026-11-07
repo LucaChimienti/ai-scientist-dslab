@@ -100,6 +100,31 @@ class WholeExamGradingTests(unittest.TestCase):
             evaluation.grade_exam(self.answer, self.solution, self.out)
             self.assertEqual(api.call_count, 4)  # saved per-problem grades reused
 
+    def test_rate_limits_are_retried_and_invalid_grades_corrected(self):
+        class RateLimitError(Exception):
+            pass
+        calls = {DEEPSEEK: [], GLM53: []}
+        def fake(request, out, references, timeout, max_seconds):
+            sent = calls[request['model']]
+            sent.append(request['messages'])
+            if request['model'] == DEEPSEEK and len(sent) == 1:
+                raise RateLimitError()
+            if request['model'] == GLM53 and len(sent) == 1:
+                out.mkdir(parents=True)
+                (out / 'response.txt').write_text('{"grades": []}', encoding='utf-8')
+                raise ValueError('Grade 1: wrong fields')
+            return judged(1)
+        with patch.object(evaluation, 'evaluate', side_effect=fake), patch.object(evaluation.time, 'sleep') as sleep,                 contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
+        self.assertEqual(report['percentage'], 100.0)
+        sleep.assert_called_once_with(evaluation.TRANSIENT_WAITS[0])
+        self.assertEqual(calls[DEEPSEEK][0], calls[DEEPSEEK][1])  # retried unchanged
+        self.assertEqual([m['role'] for m in calls[GLM53][1][-2:]], ['assistant', 'user'])
+        self.assertEqual(calls[GLM53][1][-2]['content'], '{"grades": []}')
+        self.assertIn('Grade 1: wrong fields', calls[GLM53][1][-1]['content'])
+        saved = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/request.json').read_text())
+        self.assertEqual(saved['messages'], calls[GLM53][0])  # cache key stays the uncorrected request
+
     def test_per_problem_request_is_trimmed_to_problem_and_dependencies(self):
         rubric = {'exam_grading_rules': '', 'answers': [
             dict(question_id='a', problem_id='P1', type='free_response', question='Q', answer='A1', max_points=1,

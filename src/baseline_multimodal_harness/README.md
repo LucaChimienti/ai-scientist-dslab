@@ -14,8 +14,14 @@ run any harness:
 ```bash
 python -u src/baseline_multimodal_harness/prepare_from_dataset.py                  # 86 exams, no API calls
 python -u src/baseline_multimodal_harness/derive_rubrics.py --workers 8           # each judge's partial credit
-python -u src/baseline_multimodal_harness/run_benchmark.py --model CSCS-Inference/google/gemma-4-31B-it
+python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/zai-org/GLM-5.3-Flash
 ```
+
+The Gemma 4 31B deployment (`CSCS-Inference/google/gemma-4-31B-it`) returned empty or
+unrelated answers for page images on 2026-11-07; probe it before a run. On Windows,
+enable long paths (`LongPathsEnabled` = 1 under
+`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, then restart the shell): run
+folders exceed 260 characters.
 
 `prepare_from_dataset.py` skips the 8 exams with a `selection_rule` (students answer only
 a subset of the problems; the exam percentage divides by every item). It keeps only rubric
@@ -35,7 +41,16 @@ overwrites a published reference with different content without archiving it.
 harness knows them. Multiple-choice answers are the selected option labels in lowercase as
 printed (`b`, `iii`), comma-separated when several are selected (`a,c`); a multi-select
 item scores only with the complete official set. `eval.grade_exam(answers, reference, out)`
-then grades it with both judges, whatever the harness.
+then grades it with both judges, whatever the harness. A harness that reads only the page
+images invents its own IDs (`1.1a` for `1a`); the judges match those by content, but the
+local exact MC check cannot, so give the model the dataset IDs where exact matching matters.
+
+**Frozen inputs.** References, rubrics and page renders are built once and shared, not
+rebuilt per person. `export_benchmark.py` zips them (`data/benchmark_export.zip`: the
+benchmark list plus, per exam, the reference, both judges' rubrics, their provenance and
+the rendered pages; no attempt folders) after checking every rubric is current and not
+flagged. Unzip at the repository root. The archive holds official solutions: share it
+privately only.
 
 **Transcription route: steps 1 + 2 in one go: `prepare_benchmark.py`.** Edit the `EXAMS` variable at the top of
 the script (or pass `--exams`) and run:
@@ -280,13 +295,17 @@ answers with matching IDs (ignoring case and punctuation); if a graded item has 
 matching ID, the complete candidate document is sent so the judge can match by content.
 `--judge-whole-exam` sends one request per exam instead: GLM 5.3 at high or max exceeds
 the endpoint's ~900 s limit on a whole exam; DeepSeek at max took 490 s on
-PhysikI/f93frali. This
+PhysikI/f93frali. Both judges run in parallel, each with up to `--judge-workers` (default
+4) problem requests at a time. A request rejected for rate limits or a server error is
+retried after 30, 60, 120 and 240 s; grades that fail validation (for example a stray
+field) are sent back with the error for a corrected answer, at most twice. Every attempt
+keeps its own folder under `attempts/`. This
 follows `external/command_line_scoring`: its prompt template
 (`eval_helpers/prompt.template.txt`, adapted from PDFs to JSON) plus a generated
 manifest, with the full official solution JSON as the rubric (Document 1) and the full
 candidate answer JSON as the submission (Document 2). The answering model never
 receives the reference solutions. Configure grading with
-`--judge-whole-exam`, `--judge-reasoning-effort low|high|max` (GLM 5.3, default low),
+`--judge-whole-exam`, `--judge-workers`, `--judge-reasoning-effort low|high|max` (GLM 5.3, default low),
 `--judge-deepseek-reasoning-effort` (default max), `--judge-max-tokens` (default 65536),
 `--judge-timeout` (180 seconds), and `--judge-max-seconds` (880 seconds per request).
 

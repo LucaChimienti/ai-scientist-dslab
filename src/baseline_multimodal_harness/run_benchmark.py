@@ -64,7 +64,8 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
 from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
 
 JUDGE_DEFAULTS = {"glm_reasoning_effort": JUDGE_EFFORT["glm"], "deepseek_reasoning_effort": JUDGE_EFFORT["deepseek"],
-                  "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": True}
+                  "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": True, "workers": 4}
+NOT_FINGERPRINTED = {"workers"}  # parallelism does not change grades; resume may use another value
 
 
 def update_score(summary: dict) -> None:
@@ -88,7 +89,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     judge = {**JUDGE_DEFAULTS, **(grading_settings or {})}
     if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"}:
         raise ValueError("Invalid judge settings")
-    if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds")):
+    if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds", "workers")):
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
     snapshots = preflight(root, ids)
@@ -96,7 +97,8 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                    "settings": settings.record(model), "manifest_ids": ids,
                    "prompt_sha256": common.object_hash(PROMPT),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,
-                   "judges": {m: judge_settings(m, **{k: v for k, v in judge.items() if k != "split"}).record(m) for m in JUDGES}, "grading_settings": judge,
+                   "judges": {m: judge_settings(m, **{k: v for k, v in judge.items() if k not in {"split", *NOT_FINGERPRINTED}}).record(m) for m in JUDGES},
+                   "grading_settings": {k: v for k, v in judge.items() if k not in NOT_FINGERPRINTED},
                    "judge_prompt_sha256": common.object_hash(JUDGE_PROMPT),
                    "grade_schema_sha256": common.object_hash(GRADE_SCHEMA)}
     if resume:
@@ -218,6 +220,8 @@ def main() -> int:
                         help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
     parser.add_argument("--judge-whole-exam", action="store_true",
                         help="One judge request per exam instead of one per problem")
+    parser.add_argument("--judge-workers", type=int, default=4,
+                        help="Parallel problem requests per judge; both judges run in parallel (default 4, i.e. up to 8 requests)")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
     parser.add_argument("--judge-max-seconds", type=float, default=880)
@@ -232,7 +236,7 @@ def main() -> int:
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
-                                         "split": not args.judge_whole_exam,
+                                         "split": not args.judge_whole_exam, "workers": args.judge_workers,
                                          "max_tokens": args.judge_max_tokens, "timeout": args.judge_timeout,
                                          "max_seconds": args.judge_max_seconds})
     return int(result["status"] == "failed")
