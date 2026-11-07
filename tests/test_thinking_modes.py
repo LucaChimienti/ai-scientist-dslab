@@ -93,3 +93,30 @@ class ApertusOutputTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DeepSeekEffortTests(unittest.TestCase):
+    MODEL = 'RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017'
+
+    def test_named_levels_are_sent_as_vllm_integers(self):
+        for name, value in (('low', 25), ('high', 50), ('xhigh', 75), ('max', 100)):
+            with self.subTest(name=name):
+                options = Settings(reasoning_effort=name).request_options(self.MODEL)
+                self.assertEqual(options['extra_body'], {'chat_template_kwargs': {'reasoning_effort': value}})
+                self.assertEqual(Settings(reasoning_effort=name).record(self.MODEL)['effective_reasoning'], f'{name} ({value})')
+        self.assertNotIn('extra_body', Settings().request_options(self.MODEL))
+        self.assertEqual(Settings(thinking='off').request_options(self.MODEL)['extra_body'],
+                         {'chat_template_kwargs': {'thinking': False}})
+        for kwargs in ({'reasoning_effort': 'medium'}, {'thinking': 'off', 'reasoning_effort': 'xhigh'}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                Settings(**kwargs).request_options(self.MODEL)
+
+    def test_integer_effort_for_deepseek_only(self):
+        options = Settings(reasoning_effort='10').request_options(self.MODEL)
+        self.assertEqual(options['extra_body'], {'chat_template_kwargs': {'reasoning_effort': 10}})
+        self.assertEqual(Settings(reasoning_effort='10').record(self.MODEL)['effective_reasoning'], '10 (10)')
+        for model in (GLM, QWEN, GEMMA):
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                Settings(reasoning_effort='10').request_options(model)
+        with self.assertRaises(ValueError):
+            Settings(reasoning_effort='101')

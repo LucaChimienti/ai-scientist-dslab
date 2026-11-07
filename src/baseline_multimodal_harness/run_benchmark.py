@@ -17,10 +17,12 @@ if not __package__:
 from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, PROMPT, exam_pages, run_pngs, validate_answers
-from baseline_multimodal_harness.models import Settings, add_generation_args, available_models, require_multimodal, settings_from_args
+from baseline_multimodal_harness.models import Settings, add_generation_args, available_models, effort_arg, require_multimodal, settings_from_args
 from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
-from baseline_multimodal_harness.eval_helpers.evaluate_free_response import MODEL as JUDGE_MODEL, PROMPT as JUDGE_PROMPT, GRADE_SCHEMA, number
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
+from baseline_multimodal_harness import rubrics
+from baseline_multimodal_harness.mc_policy import exam_from_path
 
 
 def preflight(root: Path, ids: list[str]) -> list[dict]:
@@ -41,7 +43,17 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
         record = common.verify_render(folder, "exam")
         if record != provenance["renders"]["exam"]:
             raise ValueError(f"Exam pages do not match the prepared source: {value}")
-        snapshots.append({"exam_id": value, "solution_path": str(path.resolve()),
+        judged = {}
+        for judge in JUDGES:
+            rubric = rubrics.rubric_path(path, judge)
+            if (rubric.parent / "human_review.json").exists():
+                raise ValueError(f"Rubric for {judge} is flagged for human review: {value}")
+            try:
+                rubrics.load_rubric(rubric, path, exam_id=exam_from_path(path))
+            except OSError:
+                raise ValueError(f"Missing rubric for {judge}; run derive_rubrics.py: {value}") from None
+            judged[judge] = {"rubric_path": str(rubric.resolve()), "rubric_sha256": common.digest(rubric)}
+        snapshots.append({"exam_id": value, "solution_path": str(path.resolve()), "rubrics": judged,
                           "solution_sha256": common.digest(path),
                           "preparation_provenance_sha256": common.digest(provenance_path),
                           "exam_render": record, "max_points": float(maximum)})
@@ -52,7 +64,8 @@ def preflight(root: Path, ids: list[str]) -> list[dict]:
 
 from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
 
-JUDGE_DEFAULTS = {"reasoning_effort": "low", "max_tokens": 65536, "timeout": 180, "max_seconds": 1800}
+JUDGE_DEFAULTS = {"glm_reasoning_effort": JUDGE_EFFORT["glm"], "deepseek_reasoning_effort": JUDGE_EFFORT["deepseek"],
+                  "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": False}
 
 
 def update_score(summary: dict) -> None:
@@ -62,24 +75,29 @@ def update_score(summary: dict) -> None:
     summary.update(aggregation="arithmetic_mean_of_exam_percentages", exam_count=len(summary["exams"]),
                    scored_exam_count=len(completed), completed_exam_average_percent=partial,
                    benchmark_score_percent=partial if len(completed) == len(summary["exams"]) else None,
-                   provisional=any(e.get("provisional", False) for e in completed))
+                   provisional=any(e.get("provisional", False) for e in completed),
+                   judge_disagreement_exams=[e["exam_id"] for e in completed if e.get("judge_disagreement_flag")])
+    full = len(completed) == len(summary["exams"])
+    summary["per_judge_benchmark_score_percent"] = {
+        judge: float(sum(Decimal(str(e["per_judge_percentage"][judge])) for e in completed) / len(completed))
+        for judge in JUDGES} if full and completed and all("per_judge_percentage" in e for e in completed) else None
 
 
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
               dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None) -> dict:
     require_multimodal(model)
     judge = {**JUDGE_DEFAULTS, **(grading_settings or {})}
-    if set(judge) != set(JUDGE_DEFAULTS) or judge["reasoning_effort"] not in {"low", "high", "max"}:
+    if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"}:
         raise ValueError("Invalid judge settings")
     if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds")):
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
     snapshots = preflight(root, ids)
-    fingerprint = {"mode": "scored_multimodal_batch_v2", "model": model, "recovery_policy": RECOVERY_POLICY,
+    fingerprint = {"mode": "scored_multimodal_batch_v4_two_judges", "model": model, "recovery_policy": RECOVERY_POLICY,
                    "settings": settings.record(model), "manifest_ids": ids,
                    "prompt_sha256": common.object_hash(PROMPT),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,
-                   "judge_model": JUDGE_MODEL, "grading_settings": judge,
+                   "judges": {m: judge_settings(m, **{k: v for k, v in judge.items() if k != "split"}).record(m) for m in JUDGES}, "grading_settings": judge,
                    "judge_prompt_sha256": common.object_hash(JUDGE_PROMPT),
                    "grade_schema_sha256": common.object_hash(GRADE_SCHEMA)}
     if resume:
@@ -95,7 +113,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     if dry_run:
         for snapshot in snapshots:
             print(f"{snapshot['exam_id']}: {snapshot['exam_render']['page_count']} ordered exam PNGs -> {model}; "
-                  f"grade / {snapshot['max_points']:g} points with {JUDGE_MODEL} ({judge['reasoning_effort']})")
+                  f"grade / {snapshot['max_points']:g} points with {', '.join(JUDGES)}")
         print("Local preflight passed; live model availability will be checked before inference.")
         print(json.dumps({"fingerprint": fingerprint, "prompt": PROMPT}, indent=2, ensure_ascii=False))
         return summary
@@ -150,10 +168,13 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 raise ValueError("Evaluation must cover the entire exam with valid points")
             if preflight(root, [value])[0] != snapshot:
                 raise ValueError("Prepared solutions changed during grading")
-            percentage = float(awarded / maximum * 100)
+            percentage = report["percentage"]
             entry.update(status="completed", evaluation_path=str(evaluation_file.resolve()),
                          evaluation_sha256=common.digest(evaluation_file), awarded_points=float(awarded),
-                         max_points=float(maximum), percentage=percentage, provisional=report.get("provisional", False))
+                         max_points=float(maximum), percentage=percentage, provisional=report.get("provisional", False),
+                         per_judge_percentage={m: r["percentage"] for m, r in report["per_judge"].items()},
+                         judge_disagreement_flag=report["judge_disagreement_flag"],
+                         exam_percentage_difference=report["agreement"]["exam_percentage_difference"])
             entry.pop("error_type", None)
             common.save_json(result.parent / "exam_result.json", {**entry, "model": model, "batch_id": summary["batch_id"]})
             print(f"  {awarded:g} / {maximum:g} points = {percentage:.2f}%", flush=True)
@@ -173,7 +194,12 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     update_score(summary)
     common.save_json(out / "summary.json", summary)
     if summary["benchmark_score_percent"] is not None:
-        print(f"Benchmark score: {summary['benchmark_score_percent']:.2f}% (mean of {len(ids)} exam percentages)")
+        print(f"Benchmark score: {summary['benchmark_score_percent']:.2f}% (mean of {len(ids)} exam percentages, "
+              f"each the mean of {len(JUDGES)} judges)")
+        for judge, score in (summary["per_judge_benchmark_score_percent"] or {}).items():
+            print(f"  {judge}: {score:.2f}%")
+        if summary["judge_disagreement_exams"]:
+            print(f"  Judges disagree (> threshold) on: {summary['judge_disagreement_exams']}")
     else:
         print("Benchmark incomplete: no final score until all exams have been graded.")
     print(f"Batch {summary['status']}; summary: {out / 'summary.json'}")
@@ -187,10 +213,15 @@ def main() -> int:
     parser.add_argument("--list-models", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default="low")
+    parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
+                        help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
+    parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
+                        help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
+    parser.add_argument("--judge-split-by-problem", action="store_true",
+                        help="One judge request per problem instead of per exam (untested live)")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
-    parser.add_argument("--judge-max-seconds", type=float, default=1800)
+    parser.add_argument("--judge-max-seconds", type=float, default=880)
     add_generation_args(parser)
     args = parser.parse_args()
     if args.list_models:
@@ -200,7 +231,9 @@ def main() -> int:
         parser.error("--model is required (use --list-models to see eligible live deployments)")
     result = benchmark(args.benchmark_file.resolve(), model=args.model, settings=settings_from_args(args),
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
-                       grading_settings={"reasoning_effort": args.judge_reasoning_effort,
+                       grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
+                                         "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
+                                         "split": args.judge_split_by_problem,
                                          "max_tokens": args.judge_max_tokens, "timeout": args.judge_timeout,
                                          "max_seconds": args.judge_max_seconds})
     return int(result["status"] == "failed")

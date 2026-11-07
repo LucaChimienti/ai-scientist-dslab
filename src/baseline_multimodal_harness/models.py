@@ -10,8 +10,18 @@ import math
 from swissai import client
 
 DEFAULT_MODEL = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
+DEEPSEEK = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+GLM53 = "CSCS-Inference/zai-org/GLM-5.3"
+# Transcription as in harness v2 (d05cb56): GLM 5.3 Flash, effort high (= "default"), temperature 0.
+# DeepSeek (any effort) did not fit the ~900 s endpoint limit for whole-exam transcription.
+TRANSCRIPTION_MODEL = DEFAULT_MODEL
+# Rubric derivation and judging: each model derives its own rubric and grades with it.
+RUBRIC_MODELS = (DEEPSEEK, GLM53)
 MULTIMODAL_MODELS = {
     DEFAULT_MODEL: "glm_effort",
+    # Probed 2026-11-06: reads images; thinking on at effort 50 by default (vLLM recipe);
+    # chat_template_kwargs reasoning_effort 1-100 changes reasoning length; thinking=false disables it.
+    DEEPSEEK: "deepseek_effort",
     "SwissAI-Research/Qwen/Qwen3.8-27B": "qwen_effort",
     "RCP-AIaaS/Qwen/Qwen3.5-397B-A17B": "provider_default",
     "RCP-AIaaS/Qwen/Qwen3.6-35B-A3B": "provider_default",
@@ -23,6 +33,10 @@ MULTIMODAL_MODELS = {
        for size in ("8B", "70B") for suffix in ("", "-thinking")},
     **{f"RCP-AIaaS/swiss-ai/Apertus-v1.5-{size}": "toggle" for size in ("8B", "70B")},
 }
+TEXT_ONLY_MODELS = {GLM53: "glm_effort"}  # HTTP 400 "not a multimodal model" on image input
+MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
+# vLLM encoder levels for DeepSeek V4.1 (the DeepSeek API maps names differently); sent as integers.
+DEEPSEEK_EFFORT = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 
 
 def require_multimodal(model: str) -> None:
@@ -30,10 +44,15 @@ def require_multimodal(model: str) -> None:
         raise ValueError(f"Model is not in the reviewed multimodal registry: {model}")
 
 
-def available_models() -> list[str]:
+def require_known(model: str) -> None:
+    if model not in MODEL_KINDS:
+        raise ValueError(f"Model is not in the reviewed model registry: {model}")
+
+
+def available_models(*, include_text_only: bool = False) -> list[str]:
     with client().with_options(timeout=30, max_retries=0) as c:
         available = {model.id for model in c.models.list().data}
-    return sorted(available.intersection(MULTIMODAL_MODELS))
+    return sorted(available.intersection(MODEL_KINDS if include_text_only else MULTIMODAL_MODELS))
 
 
 @dataclass(frozen=True)
@@ -44,29 +63,47 @@ class Settings:
     timeout: float = 180
     max_seconds: float = 900
     thinking: str = "auto"
+    top_p: float | None = None  # omitted from requests unless set
 
     def __post_init__(self):
         if self.max_tokens <= 0 or any(not math.isfinite(v) or v <= 0 for v in (self.timeout, self.max_seconds)):
             raise ValueError("Token and time budgets must be positive and finite")
         if not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2:
             raise ValueError("Temperature must be between 0 and 2")
-        if self.reasoning_effort not in {"default", "low", "medium", "high", "max", "xhigh"}:
+        if self.top_p is not None and (not math.isfinite(self.top_p) or not 0 < self.top_p <= 1):
+            raise ValueError("top_p must be in (0, 1]")
+        if self.reasoning_effort not in {"default", "low", "medium", "high", "max", "xhigh"} \
+                and not (self.reasoning_effort.isdigit() and 1 <= int(self.reasoning_effort) <= 100):
             raise ValueError("Unknown reasoning effort")
         if self.thinking not in {"auto", "on", "off"}:
             raise ValueError("Thinking must be auto, on, or off")
 
     def request_options(self, model: str) -> dict:
-        require_multimodal(model)
+        require_known(model)
         result = {"max_tokens": self.max_tokens, "temperature": self.temperature}
-        kind = MULTIMODAL_MODELS[model]
+        if self.top_p is not None:
+            result["top_p"] = self.top_p
+        kind = MODEL_KINDS[model]
         effort = self.reasoning_effort
         template = {}
         if kind == "glm_effort":
             if self.thinking == "off":
-                raise ValueError("GLM 5.3 Flash is thinking-only")
+                raise ValueError("GLM 5.3 deployments are thinking-only")
             if effort not in {"default", "low", "high", "max"}:
                 raise ValueError("GLM effort must be low, high, or max")
             template["reasoning_effort"] = "high" if effort == "default" else effort
+        elif kind == "deepseek_effort":
+            if self.thinking == "off":
+                if effort != "default":
+                    raise ValueError("Reasoning effort cannot be selected with thinking off")
+                template["thinking"] = False
+            else:
+                if effort not in {"default", *DEEPSEEK_EFFORT} and not effort.isdigit():
+                    raise ValueError("DeepSeek effort must be low, high, xhigh, max, or an integer 1-100")
+                if self.thinking == "on":
+                    template["thinking"] = True
+                if effort != "default":
+                    template["reasoning_effort"] = DEEPSEEK_EFFORT.get(effort) or int(effort)
         elif kind == "qwen_effort":
             if effort not in {"default", "low", "medium", "xhigh"}:
                 raise ValueError("Qwen 3.8 effort must be low, medium, or xhigh")
@@ -93,10 +130,14 @@ class Settings:
 
     def record(self, model: str) -> dict:
         options = self.request_options(model)
-        kind = MULTIMODAL_MODELS[model]
+        kind = MODEL_KINDS[model]
         effective = "provider_default"
         if kind == "glm_effort":
             effective = options["extra_body"]["chat_template_kwargs"]["reasoning_effort"]
+        elif kind == "deepseek_effort":
+            effective = "off" if self.thinking == "off" else (
+                "provider_default (50)" if self.reasoning_effort == "default"
+                else f"{self.reasoning_effort} ({DEEPSEEK_EFFORT.get(self.reasoning_effort) or int(self.reasoning_effort)})")
         elif kind == "qwen_effort":
             effective = "off" if self.thinking == "off" else (
                 "provider_default" if self.reasoning_effort == "default" else self.reasoning_effort)
@@ -107,13 +148,21 @@ class Settings:
         return {**asdict(self), "effective_reasoning": effective, "request_options": options}
 
 
+def effort_arg(value: str) -> str:
+    if value in {"default", "low", "medium", "high", "max", "xhigh"} or (value.isdigit() and 1 <= int(value) <= 100):
+        return value
+    raise ValueError(value)
+
+
 def add_generation_args(parser) -> None:
     parser.add_argument("--max-tokens", type=int, default=Settings().max_tokens)
     parser.add_argument("--thinking", choices=["auto", "on", "off"], default="auto",
                         help="Thinking toggle; auto preserves the deployment default")
-    parser.add_argument("--reasoning-effort", choices=["default", "low", "medium", "high", "max", "xhigh"],
-                        default="default", help="GLM: low/high/max (default high); Qwen 3.8: low/medium/xhigh; other models: default")
+    parser.add_argument("--reasoning-effort", type=effort_arg, default="default",
+                        help="GLM: low/high/max (default high); Qwen 3.8: low/medium/xhigh; "
+                             "DeepSeek: low/high/xhigh/max or an integer 1-100; other models: default")
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=None, help="Nucleus sampling; omitted from requests by default")
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--max-seconds", type=float, default=900)
 

@@ -3,6 +3,46 @@
 This package replaces `src/baseline_harness/`. Run commands from the repository
 root with the project Python environment. Data stays git-ignored under `data/`.
 
+## Pipeline
+
+**Steps 1 + 2 in one go: `prepare_benchmark.py`.** Edit the `EXAMS` variable at the top of
+the script (or pass `--exams`) and run:
+
+```bash
+.venv/bin/python src/baseline_multimodal_harness/prepare_benchmark.py --dry-run   # local checks only
+.venv/bin/python -u src/baseline_multimodal_harness/prepare_benchmark.py          # EXAMS from the script
+.venv/bin/python -u src/baseline_multimodal_harness/prepare_benchmark.py --exams PhysikI/f93frali
+```
+
+It transcribes all listed exams (step 1, `prepare_solutions`), then derives both rubrics
+(step 2, `derive_rubrics`) only for exams whose transcription succeeded or was reused, and
+finally prints a summary table (transcription status, items, points, derivation targets,
+rubric status and effort per model, ready / needs human review). The summary is saved to
+`data/prepared_solutions/benchmark_runs/<run_id>/summary.json`. Matching transcriptions and
+rubrics are reused without API calls; `--force` redoes them. The exit code is nonzero if any
+exam is not ready. Changing the transcription prompt invalidates cached transcriptions, so
+exams transcribed with an older prompt are transcribed again.
+
+| Step | Command | Models | Output |
+|---|---|---|---|
+| 1 Transcribe | `prepare_solutions.py --exams …` | GLM 5.3 Flash, effort high, temperature 0 (as in harness v2), one vision request per exam | `prepared_solutions/<exam>/answers.json` |
+| 2 Derive per-step partial credit | `derive_rubrics.py` | DeepSeek V4.1 Flash 1017 (effort 50, retried once at 5 on a time-limit failure) and GLM 5.3 (high, retried once at low on a time-limit failure), separately (text) | `prepared_solutions/<exam>/rubrics/<model>/answers.json` |
+| 3 Answer | `run_benchmark.py --model …` | model under test (vision) | `mulidmodal_hanress_benchmark/<model>/<exam>/<run>/answers.json` |
+| 4 Grade | inside `run_benchmark.py`, or `eval.py` | GLM 5.3 (low) and DeepSeek (max), each with its own rubric | `<run>/grades/<judge>/evaluation.json` + combined `grades/evaluation.json` |
+
+**Endpoint time limit.** Requests to the Swiss AI endpoint end at about 900 s
+(observed, not documented: several runs on two deployments stopped at 903–907 s with
+`finish_reason=stop` and an empty or truncated answer); connections also dropped
+earlier (471–578 s) a few times. Our scripts stop at 880 s and flag the run instead.
+Whole-exam vision transcription with DeepSeek (any thinking effort) and GLM 5.3 Flash at
+max did not fit; GLM 5.3 Flash at high did (397 s and 741 s on the pilot exams). GLM 5.3
+as a whole-exam judge fits only at low.
+
+A transcription or derivation that fails or is invalid is never published; it is
+flagged in `human_review.json` (beside the transcription, or beside that model's
+rubric) and listed in the batch summary. Delete the file once the cause is fixed
+and the step has been rerun.
+
 ## Prepare several exams
 
 ```bash
@@ -28,12 +68,53 @@ exam, and official answers and partial-credit rules from the solution sheet.
 Missing maxima are checked in both documents; conflicting values are recorded in
 grading notes, with the exam maximum preferred. Unprinted allocations are never
 invented. The changed prompt invalidates cached preparations automatically.
+Besides each item's question, official answer, maximum, steps and notes, the
+transcription records `dependencies` (earlier sub-questions whose result an item
+explicitly uses), and top-level `exam_grading_rules` (printed exam-wide rules such
+as follow-through or MC rules; passed to the judges), `printed_total_points`
+(checked against the sum of maxima) and `grading_notes` (transcription remarks).
 
-Solution extraction defaults to GLM 5.3 Flash with high reasoning, temperature
-0, a 65,536-token output budget including reasoning, a 180-second network read
-timeout, and a 900-second overall streaming budget checked as chunks arrive.
-Use `--model`, `--reasoning-effort`, `--max-tokens`, `--temperature`, `--timeout`,
-and `--max-seconds` to configure it. No automatic inference retries are made.
+## Derive partial credit (step 2)
+
+```bash
+.venv/bin/python src/baseline_multimodal_harness/derive_rubrics.py --dry-run     # list targets per exam
+.venv/bin/python -u src/baseline_multimodal_harness/derive_rubrics.py            # every exam in benchmark_exams.txt
+.venv/bin/python -u src/baseline_multimodal_harness/derive_rubrics.py --exams PhysikI/f93frali --models CSCS-Inference/zai-org/GLM-5.3
+```
+
+Targets are free-response items worth more than one point without an official
+breakdown; items whose official steps have unreadable points (only points are
+assigned; the official descriptions are kept); and items whose official step
+points do not sum to the maximum (a complete breakdown summing to the maximum,
+based on the official steps; the original steps are kept in
+`official_partial_credit`). One-point items without a breakdown stay 0 or 1. The model receives the whole transcription, the exam's official
+breakdowns as style examples, and per target a point increment: the finest unit
+used by the exam's official steps, or 25% of the item maximum when the exam has
+none. Its output is merged locally and rejected unless every official field is
+unchanged, each derived step is a positive multiple of the increment, and the
+steps sum exactly to the maximum. Each step's entry records
+`partial_credit_source: official|derived` and a `derivation_note`. A rubric is
+reused while the transcription hash, model, request options and prompt match.
+GLM 5.3 derives at high reasoning and temperature 0 (`--glm-reasoning-effort`; at high it
+took 789 s for 16 items on PhysikI/f93frali, so larger exams may time out); if the request
+hits the time limit or the connection drops, it is retried once at `--glm-fallback-effort`
+(default `low`; `none` disables). DeepSeek
+derives with `--deepseek-reasoning-effort` (default `50`; named levels or 1-100),
+temperature 1.0 and top_p 0.95; if that request hits the time limit or the connection
+drops, it is retried once at `--deepseek-fallback-effort` (default `5`, `none` disables).
+Invalid content is never retried. A rubric published after a fallback records the effort
+actually used (`settings`) and the requested one (`requested_settings`). On
+PhysikI/f93frali, DeepSeek at effort 5 and 50 gave identical point splits (about 200 s).
+`--max-seconds` defaults to 880.
+
+Solution extraction defaults to GLM 5.3 Flash with high reasoning (as in harness v2),
+temperature 0, a 65,536-token output budget including reasoning, a 180-second network
+read timeout and a 900-second overall streaming budget. DeepSeek V4.1 Flash 1017 can be
+chosen with `--model`; it then gets `MODEL_DEFAULTS` (effort `xhigh`, temperature 1.0,
+top_p 0.95, 200,000 tokens), but whole-exam DeepSeek transcription did not fit the
+endpoint's ~900 s limit at any effort. Explicit flags override the defaults:
+`--model`, `--reasoning-effort`, `--max-tokens`, `--temperature`, `--top-p`, `--timeout`,
+`--max-seconds`. No automatic inference retries are made.
 
 Validated output is published as:
 
@@ -93,7 +174,7 @@ Dry runs inspect local PDFs only and do not create images/files or contact APIs.
 
 Model IDs must be in the reviewed image-capable registry in `models.py` and
 present in the live `/models` catalogue. Unknown or text-only IDs are rejected.
-The registry covers GLM 5.3 Flash, Qwen 3.8 27B / 3.5 397B / 3.6 35B, Kimi K2.7
+The registry covers GLM 5.3 Flash, DeepSeek V4.1 Flash 1017, Qwen 3.8 27B / 3.5 397B / 3.6 35B, Kimi K2.7
 Code, Gemma 4 31B / E4B, Mistral Small 3.2, and the listed Apertus v1.5 variants.
 The exact deployments currently selectable are printed by `--list-models`.
 New deployments need explicit modality review and a registry entry.
@@ -104,6 +185,8 @@ server thinking defaults. Explicit `--thinking on|off` is supported where listed
 | Model | `--thinking` | `--reasoning-effort` |
 |---|---|---|
 | GLM 5.3 Flash | `auto`, `on` (always thinking) | `default` = `high`; `low`, `high`, `max` |
+| DeepSeek V4.1 Flash 1017 | `auto` (thinking), `on`, `off` | `default` (= 50); `low` 25, `high` 50, `xhigh` 75, `max` 100, or an integer 1–100 (sent as an integer in `chat_template_kwargs.reasoning_effort`; `medium`/`minimal` are rejected by the server) |
+| GLM 5.3 (text-only; derivation and judging) | `auto`, `on` | `default` = `high`; `low`, `high`, `max` |
 | Qwen 3.8 27B | `auto`, `on`, `off` | `default` = server default; `low`, `medium`, `xhigh` while thinking |
 | Kimi K2.7 Code | `auto`, `on` (always thinking) | `default` only |
 | Gemma 4 31B | `auto`, `on`, `off` | `default` only |
@@ -154,12 +237,21 @@ Every exam is preflighted before any answering request: published solution hash,
 provenance, page count, consecutive numbering, and image hashes must match.
 Each request sends only that exam's PNGs in numeric order, all pages together,
 with the existing baseline prompt. Solutions and rubrics are never included.
-Each exam is graded immediately after answering: MC is checked locally and free
-response is graded one question at a time by GLM 5.3, with low reasoning by default.
-The judge receives the original question text, official answer, and point breakdown;
-the answering model never receives these reference solutions. Configure grading
-with `--judge-reasoning-effort low|high|max`, `--judge-max-tokens` (default 65536),
-`--judge-timeout` (180 seconds), and `--judge-max-seconds` (1800 seconds per question).
+Each exam is graded immediately after answering by two judges, DeepSeek V4.1
+Flash 1017 at `max` effort and GLM 5.3 at `low` effort (`JUDGE_EFFORT` in
+`eval_helpers/evaluate_exam.py`), each with the rubric it derived itself. Each judge
+makes one request per exam that grades every item, multiple choice included. GLM 5.3
+at high or max exceeds the endpoint's ~900 s limit on a whole exam; DeepSeek at max
+took 490 s on PhysikI/f93frali. `--judge-split-by-problem` (untested live) sends one
+request per problem instead, merged into one validated exam grade. This
+follows `external/command_line_scoring`: its prompt template
+(`eval_helpers/prompt.template.txt`, adapted from PDFs to JSON) plus a generated
+manifest, with the full official solution JSON as the rubric (Document 1) and the full
+candidate answer JSON as the submission (Document 2). The answering model never
+receives the reference solutions. Configure grading with
+`--judge-reasoning-effort low|high|max` (GLM 5.3, default low),
+`--judge-deepseek-reasoning-effort` (default max), `--judge-max-tokens` (default 65536),
+`--judge-timeout` (180 seconds), and `--judge-max-seconds` (880 seconds per request).
 
 All new model answers and grades live in the user-named folder:
 
@@ -175,10 +267,13 @@ data/mulidmodal_hanress_benchmark/
         provenance.json
         exam_result.json              # points and exam percentage
         grades/
-          evaluation.json             # total / maximum and question grades
-          inputs.json
-          mc_check.json
-          questions/<index>/...       # checkpointed judge artifacts
+          evaluation.json             # mean of judges, per-judge scores, agreement, flags
+          <judge>/
+            evaluation.json           # total / maximum, item grades, review flag
+            inputs.json
+            request.json, grades.json # whole-exam judge request and validated result
+            mc_check.json             # local exact MC check (diagnostic only)
+            attempts/<run_id>/...     # raw judge response, reasoning, provenance
     batches/<batch_id>/summary.json    # benchmark score and all exam run links
 ```
 
@@ -188,7 +283,14 @@ are encoded in model folders so different providers do not share a directory.
 Original PNGs remain in `data/items/`; prepared official solutions remain in
 `data/prepared_solutions/`. Historical experiments in the old layout are preserved.
 
-For each exam, `percentage = 100 * awarded_points / max_points`. The final
+For each exam and judge, `percentage = 100 * awarded_points / max_points`; the
+exam percentage is the mean over the two judges. The combined evaluation reports
+agreement (percentage difference, exact-agreement rate, mean absolute item
+difference, items differing by at least half their points) and sets
+`judge_disagreement_flag` when the judges' percentages differ by more than 10
+points (`DISAGREEMENT_FLAG_POINTS` in `eval.py`); the flag makes the exam
+provisional. The batch summary also reports `per_judge_benchmark_score_percent`
+and `judge_disagreement_exams`. The final
 `benchmark_score_percent` in the batch summary is the arithmetic mean of these
 exam percentages: every exam has equal weight, regardless of its maximum points.
 For example, 1/2 and 9/10 produce (50% + 90%) / 2 = **70%**, not 10/12.
@@ -202,7 +304,7 @@ Exams with zero total maximum points are rejected before inference.
 
 Resume verifies model, generation and judge settings, prompts, schemas, source
 hashes, and saved output hashes. Saved answers are reused if only grading failed;
-validated question-grade checkpoints are also reused. Interrupted or failed answer
+a validated whole-exam grade with an identical request is also reused. Interrupted or failed answer
 attempts get new run folders. Each attempt is preserved, and failures do not block
 later exams. Resume the same batch to obtain the final full-coverage score.
 
@@ -226,20 +328,29 @@ Answer lookup prefers the new model/exam run folders, falling back to historical
 use the full API ID if multiple providers share a model name. Evaluation prefers
 `data/prepared_solutions/<course>/<stem>/answers.json` when
 available. `--solutions` overrides it; legacy solution runs remain the fallback.
-MC is scored locally. Free response is evaluated sequentially, one sub-question
-per request, by GLM 5.3. `--reasoning-effort low|high|max` selects effort (default
-low), and `--questions 2a 2b` limits evaluation to specified free-response IDs.
-The default judge output budget is 65,536 tokens per question, including reasoning.
-Each grade is checkpointed; `--resume <evaluation-run>` reuses matching grades.
+Both judges grade all items in one whole-exam request each (`--split-by-problem` for
+one request per problem), each with its own rubric from `rubrics/<judge>/` beside the
+transcription (`--judges` selects a subset). `--glm-reasoning-effort` defaults to `low`
+and `--deepseek-reasoning-effort` to `max`. The default judge output budget is 65,536
+tokens per request, including reasoning.
+`--resume <evaluation-run>` reuses a matching saved grade.
 Standalone grading writes beneath the candidate run in `grades/<run_id>/`.
 When explicitly grading a historical answer file, it copies that answer into a
 new imported run in the model-owned folder and stores new grades there, leaving
 the original experiment intact.
 
-`evaluation.json` records achieved / maximum points and MC/free-response subtotals.
-Subset evaluations are labelled as subsets. Review flags make totals provisional.
-Flags can come from the judge or be added locally from missing/inconsistent rubric
-allocations or official grading notes; locally added flags never alter marks.
+The judge returns the toolkit's result format: one grade per manifest item
+(`rubric_item`, `rubric_name`, `max_points`, `awarded_points`, `explanation`) and one
+exam-level `human_review_recommended` / `human_review_reason`. It is validated like
+the toolkit's `validate_result`: every item once in manifest order, exact names and
+maxima, scores in the item's domain (MC and items without stated partial credit:
+0 or maximum; items with partial-credit steps or rules: continuous), and flag and
+reason consistent. `evaluation.json` records the total, MC/free-response subtotals,
+all item grades, and the review flag; a flag makes the total provisional. The exam
+flag can come from the judge or be added locally for free-response items with
+missing/inconsistent allocations or official grading notes; this never alters marks.
+`local_mc_check` records the exact-letter MC comparison and lists where it disagrees
+with the judge; it does not affect the score.
 Extraction accuracy and judge decisions still need independent review.
 
 ## Offline checks
@@ -252,11 +363,12 @@ The integration tests use synthetic PDFs, temporary directories, and mocked API
 responses. No real exam data is sent and no paid inference runs during tests.
 
 Exam-specific exception: `PhysikIII/cv5arst3` permits multiple correct MC options.
-Use comma-separated letters (`a,b`). MC grading compares the complete sets,
-ignores option order, and awards full points only for an exact match. Other
+Use comma-separated letters (`a,b`). The judge prompt states that full points
+require the exact official set, in any order; the local diagnostic compares sets. Other
 exams retain single-letter validation. Missing official answers still block
 publication; this exception does not supply a missing gold answer.
 
-Unmatched candidate question IDs are ignored (no fuzzy matching). Missing reference
-answers receive zero, including free-response items scored locally without a judge
-request. The full reference maximum remains the denominator.
+The judge sees the complete candidate JSON and matches answers by content, so a
+differently written question ID can still be graded; such IDs are listed in
+`unmatched_candidate_ids`. Unanswered items receive zero from the judge. The full
+reference maximum remains the denominator.

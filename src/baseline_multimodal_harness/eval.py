@@ -1,12 +1,16 @@
-"""Evaluate both answer JSONs: local MC checks + GLM 5.3, one free-response question at a time.
+"""Evaluate one answer JSON with two judges, each using the rubric it derived itself.
 
 Usage:
   python src/baseline_multimodal_harness/eval.py --dry-run
   python -u src/baseline_multimodal_harness/eval.py --answers path/to/answers.json --solutions path/to/answers.json
 
-Defaults to the latest GLM 5.3 Flash answers and graded solution extraction on
-wq2npp8i. Saves evaluation.json with total achieved / maximum points alongside
-the candidate run under grades/<UTC run id>/ in data/mulidmodal_hanress_benchmark/.
+Defaults to the latest GLM 5.3 Flash answers on wq2npp8i. --solutions is the published
+transcription (data/prepared_solutions/<course>/<stem>/answers.json); each judge's rubric
+is read from rubrics/<judge>/ beside it (create with derive_rubrics.py). Every judge grades
+the whole exam in one request, MC included, following external/command_line_scoring.
+The exam score is the mean of the judges' percentages; agreement metrics are reported
+and an exam is flagged when the judges' percentages differ by more than
+DISAGREEMENT_FLAG_POINTS. The local exact MC comparison is saved as a diagnostic only.
 """
 from __future__ import annotations
 
@@ -23,23 +27,198 @@ if not __package__:
 from swissai import ROOT
 from baseline_multimodal_harness.mc_policy import exam_from_path
 from baseline_multimodal_harness.baseline_png_harness import validate_answers, write_json
-from baseline_multimodal_harness.parse_solution_from_png import validate_solutions
-from baseline_multimodal_harness.eval_helpers.check_mc import compare, latest, load, solution_for_exam, answer_for_exam
-from baseline_multimodal_harness.eval_helpers.evaluate_free_response import MODEL, build_request, evaluate, number
-from baseline_multimodal_harness.output_paths import benchmark_root, exam_runs, exam_id_from_folder
+from baseline_multimodal_harness.eval_helpers.check_mc import compare, load, solution_for_exam, answer_for_exam
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import (
+    JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE, RESULT_SCHEMA, build_request, check_grades, evaluate, judge_settings, number,
+    problem_groups, validate_result)
+from baseline_multimodal_harness.models import Settings, effort_arg
+from baseline_multimodal_harness.output_paths import benchmark_root, exam_runs, exam_id_from_folder, model_slug
+from baseline_multimodal_harness import rubrics
+
+DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam percentages
 
 
-def summarize(mc: dict, free: dict) -> dict:
-    free_earned = sum((number(g["awarded_points"]) for g in free["grades"]), Decimal(0))
-    free_max = sum((number(g["max_points"]) for g in free["grades"]), Decimal(0))
-    earned, maximum = number(mc["awarded_points"]) + free_earned, number(mc["max_points"]) + free_max
-    reviews = [g["question_id"] for g in free["grades"] if g["human_review_reason"].strip()]
+def exam_label(solution_path: Path) -> str:
+    """Course/exam for prepared solutions (data/prepared_solutions/<course>/<stem>/answers.json)."""
+    return exam_from_path(solution_path) or exam_id_from_folder(solution_path.parent)
+
+
+def local_mc_diagnostic(answers: dict, solutions: dict, grades: list[dict], exam_id: str) -> dict:
+    """Exact-letter MC check, compared with the judge; informational only."""
+    if not any(s["type"] == "multiple_choice" for s in solutions.values()):
+        return {"awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0, "judge_disagreements": []}
+    mc = compare(answers, solutions, exam_id=exam_id)
+    judged = {g["rubric_item"]: number(g["awarded_points"]) for g in grades}
+    mc["judge_disagreements"] = [
+        {"question_id": q["question_id"], "local_status": q["status"], "local_points": q["awarded_points"],
+         "judge_points": float(judged[q["question_id"]])}
+        for q in mc["questions"] if Decimal(str(q["awarded_points"])) != judged[q["question_id"]]]
+    return mc
+
+
+def summarize(result: dict, solutions: dict, mc: dict) -> dict:
+    types = {qid: s["type"] for qid, s in solutions.items()}
+    def subtotal(kind, field):
+        return float(sum((number(g[field]) for g in result["grades"] if types[g["rubric_item"]] == kind), Decimal(0)))
+    earned = sum((number(g["awarded_points"]) for g in result["grades"]), Decimal(0))
+    maximum = sum((number(g["max_points"]) for g in result["grades"]), Decimal(0))
     return {"total_awarded_points": float(earned), "total_max_points": float(maximum),
-            "score": f"{earned:g} / {maximum:g}",
-            "mc_awarded_points": mc["awarded_points"], "mc_max_points": mc["max_points"],
-            "free_response_awarded_points": float(free_earned), "free_response_max_points": float(free_max),
-            "human_review_question_ids": reviews, "provisional": bool(reviews),
-            "mc": mc, "free_response": free}
+            "score": f"{earned:g} / {maximum:g}", "percentage": float(earned / maximum * 100),
+            "scope": "full_exam", "full_exam_max_points": float(maximum),
+            "mc_awarded_points": subtotal("multiple_choice", "awarded_points"),
+            "mc_max_points": subtotal("multiple_choice", "max_points"),
+            "free_response_awarded_points": subtotal("free_response", "awarded_points"),
+            "free_response_max_points": subtotal("free_response", "max_points"),
+            "human_review_recommended": result["human_review_recommended"],
+            "human_review_reason": result["human_review_reason"],
+            "provisional": result["human_review_recommended"],
+            "derived_rubric_items": [qid for qid, s in solutions.items() if s.get("partial_credit_source") == "derived"],
+            "grades": result["grades"],
+            "local_mc_check": {"awarded_points": mc["awarded_points"], "max_points": mc["max_points"],
+                               "judge_disagreements": mc["judge_disagreements"]}}
+
+
+def grade_request(request: dict, part: Path, references: list[dict], model: str, settings: Settings, label: str) -> dict:
+    """One judge request; reuse only an identical, re-validated saved grade."""
+    from baseline_multimodal_harness.batch_common import save_json
+
+    grade_file = part / "grades.json"
+    if grade_file.exists():
+        if json.loads((part / "request.json").read_text(encoding="utf-8")) != request:
+            raise ValueError("Cached grade request differs from the current prompt or settings")
+        print(f"  {model}: reusing saved grade ({label})", flush=True)
+        return check_grades(json.loads(grade_file.read_text(encoding="utf-8")), references)
+    part.mkdir(parents=True, exist_ok=True)
+    save_json(part / "request.json", request)
+    attempt = part / "attempts" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    print(f"  {model}: grading {len(references)} items ({label})", flush=True)
+    result = evaluate(request, attempt, references, settings.timeout, settings.max_seconds)
+    save_json(grade_file, result)
+    return result
+
+
+def grade_with_judge(answer_path: Path, rubric_path: Path, transcription_path: Path, out: Path, model: str,
+                     settings: Settings, *, split: bool = False, dry_run: bool = False) -> dict:
+    """Whole exam in one request, or (split) one request per problem merged into one exam grade."""
+    from baseline_multimodal_harness.batch_common import object_hash, save_json
+
+    identity = exam_from_path(transcription_path)
+    rubric = rubrics.load_rubric(rubric_path, transcription_path, exam_id=identity)
+    answers, answer_hash = load(answer_path)
+    solutions, rubric_hash = load(rubric_path)
+    validate_answers({"answers": list(answers.values())}, exam_id=identity)
+    references = rubric["answers"]
+    args = (exam_label(transcription_path), rubric_path.read_bytes(), answer_path.read_bytes(), model, settings)
+    parts = ([(pid, ids, build_request(*args, only=ids)) for pid, ids in problem_groups(references)] if split
+             else [(None, [r["question_id"] for r in references], build_request(*args))])
+    if dry_run:
+        for _, _, request in parts:
+            print(json.dumps(request, indent=2, ensure_ascii=False))
+        return {}
+    fingerprint = {"mode": "per_problem" if split else "whole_exam", "answers_sha256": answer_hash,
+                   "rubric_sha256": rubric_hash, "judge_model": model, "settings": settings.record(model),
+                   "prompt_sha256": object_hash(PROMPT_TEMPLATE), "schema_sha256": object_hash(RESULT_SCHEMA)}
+    input_file = out / "inputs.json"
+    if input_file.exists():
+        if json.loads(input_file.read_text(encoding="utf-8"))["fingerprint"] != fingerprint:
+            raise ValueError(f"Grading inputs/settings changed for {model}; start a new run")
+    else:
+        out.mkdir(parents=True, exist_ok=True)
+        save_json(input_file, {"fingerprint": fingerprint, "answers_path": str(answer_path.resolve()),
+                               "rubric_path": str(rubric_path.resolve())})
+    if not split:
+        result = grade_request(parts[0][2], out, references, model, settings, "whole exam, one request")
+    else:
+        grades, reasons = [], []
+        for pid, ids, request in parts:
+            subset = [r for r in references if r["question_id"] in ids]
+            part = grade_request(request, out / "problems" / pid, subset, model, settings, f"problem {pid}")
+            grades.extend(part["grades"])
+            if part["human_review_reason"].strip():
+                reasons.append(f"[Problem {pid}] {part['human_review_reason'].strip()}")
+        result = validate_result({"grades": grades, "human_review_recommended": bool(reasons),
+                                  "human_review_reason": "\n".join(reasons)}, references)
+        save_json(out / "grades.json", result)
+    mc = local_mc_diagnostic(answers, solutions, result["grades"], identity)
+    save_json(out / "mc_check.json", mc)
+    report = summarize(result, solutions, mc)
+    report.update(unmatched_candidate_ids=sorted(set(answers) - set(solutions)), judge_model=model,
+                  settings=settings.record(model), rubric_path=str(rubric_path.resolve()))
+    save_json(out / "evaluation.json", report)
+    print(f"  {model}: {report['score']} points ({report['percentage']:.2f}%)", flush=True)
+    if mc["judge_disagreements"]:
+        print(f"    judge and local MC check disagree on: {[d['question_id'] for d in mc['judge_disagreements']]}", flush=True)
+    return report
+
+
+def agreement(reports: dict[str, dict]) -> dict:
+    """Pairwise-free metrics that also work for more than two judges (max - min per item)."""
+    models = list(reports)
+    grades = {m: {g["rubric_item"]: g for g in reports[m]["grades"]} for m in models}
+    ids = [g["rubric_item"] for g in reports[models[0]]["grades"]]
+    differing, total_diff = [], Decimal(0)
+    for qid in ids:
+        awards = {m: number(grades[m][qid]["awarded_points"]) for m in models}
+        maximum = number(grades[models[0]][qid]["max_points"])
+        diff = max(awards.values()) - min(awards.values())
+        total_diff += diff
+        if diff:
+            differing.append({"question_id": qid, "max_points": float(maximum), "difference": float(diff),
+                              "large": bool(maximum) and diff * 2 >= maximum,
+                              "awarded_points": {m: float(v) for m, v in awards.items()}})
+    percentages = [reports[m]["percentage"] for m in models]
+    return {"judges": models, "exam_percentage_difference": max(percentages) - min(percentages),
+            "items_compared": len(ids), "exact_agreement_rate": (len(ids) - len(differing)) / len(ids),
+            "mean_absolute_item_difference_points": float(total_diff / len(ids)),
+            "large_disagreement_item_ids": [d["question_id"] for d in differing if d["large"]],
+            "differing_items": differing}
+
+
+def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tuple[str, ...] = JUDGES,
+               glm_reasoning_effort: str = JUDGE_EFFORT["glm"], deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
+               max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880,
+               split: bool = False, dry_run: bool = False) -> dict:
+    """Grade with every judge, then combine: mean of exam percentages plus agreement metrics."""
+    from baseline_multimodal_harness.batch_common import save_json
+
+    solutions, _ = load(solution_path)
+    maximum = sum((number(s["max_points"]) for s in solutions.values()), Decimal(0))
+    if maximum <= 0:
+        raise ValueError("An exam needs positive maximum points to compute its percentage")
+    reports = {}
+    for model in judges:
+        settings = judge_settings(model, glm_reasoning_effort=glm_reasoning_effort,
+                                  deepseek_reasoning_effort=deepseek_reasoning_effort, max_tokens=max_tokens,
+                                  timeout=timeout, max_seconds=max_seconds)
+        report = grade_with_judge(answer_path, rubrics.rubric_path(solution_path, model), solution_path,
+                                  out / model_slug(model), model, settings, split=split, dry_run=dry_run)
+        if not dry_run and number(report["total_max_points"]) != maximum:
+            raise ValueError(f"{model}: graded maximum differs from official maximum")
+        reports[model] = report
+    if dry_run:
+        return {}
+    percentage = sum(r["percentage"] for r in reports.values()) / len(reports)
+    combined = {"scope": "full_exam", "aggregation": "mean_of_judge_percentages", "percentage": percentage,
+                "total_max_points": float(maximum), "full_exam_max_points": float(maximum),
+                "total_awarded_points": percentage * float(maximum) / 100,
+                "score": f"{percentage * float(maximum) / 100:.4g} / {maximum:g}",
+                "per_judge": {m: {k: r[k] for k in ("percentage", "total_awarded_points", "score",
+                                                    "human_review_recommended", "human_review_reason",
+                                                    "derived_rubric_items", "rubric_path")}
+                              | {"evaluation_path": str((out / model_slug(m) / "evaluation.json").resolve())}
+                              for m, r in reports.items()}}
+    flag = False
+    if len(reports) > 1:
+        combined["agreement"] = agreement(reports)
+        flag = combined["agreement"]["exam_percentage_difference"] > DISAGREEMENT_FLAG_POINTS
+    combined.update(judge_disagreement_flag=flag, disagreement_threshold_points=DISAGREEMENT_FLAG_POINTS,
+                    provisional=flag or any(r["provisional"] for r in reports.values()))
+    save_json(out / "evaluation.json", combined)
+    line = " | ".join(f"{m.rsplit('/', 1)[-1]} {r['percentage']:.2f}%" for m, r in reports.items())
+    print(f"Exam grade: {percentage:.2f}% (mean; {line})", flush=True)
+    if flag:
+        print(f"  Judges disagree by {combined['agreement']['exam_percentage_difference']:.1f} percentage points: flagged", flush=True)
+    return combined
 
 
 def main() -> int:
@@ -47,45 +226,30 @@ def main() -> int:
     p.add_argument("--exam-dir", type=Path, default=ROOT / "data/items/PhysikI/wq2npp8i")
     p.add_argument("--answer-model", default="GLM-5.3-Flash", help="Input folder suffix, not the judge model")
     p.add_argument("--answers", type=Path)
-    p.add_argument("--solutions", type=Path)
-    p.add_argument("--reasoning-effort", choices=["low", "high", "max"], default="low")
-    p.add_argument("--questions", nargs="+", help="Evaluate only these free-response IDs (MC subtotal remains separate)")
-    p.add_argument("--max-tokens", type=int, default=65536, help="Per-question output budget including reasoning")
+    p.add_argument("--solutions", type=Path, help="Published transcription; rubrics are read from rubrics/<judge>/ beside it")
+    p.add_argument("--judges", nargs="+", default=list(JUDGES), choices=list(JUDGES))
+    p.add_argument("--glm-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
+                   help="GLM 5.3 judge only")
+    p.add_argument("--deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
+                   help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
+    p.add_argument("--max-tokens", type=int, default=65536, help="Whole-exam output budget per judge, including reasoning")
     p.add_argument("--timeout", type=float, default=180)
-    p.add_argument("--max-seconds", type=float, default=1800, help="Per-question streaming time budget")
-    p.add_argument("--resume", type=Path, help="Resume a per-question evaluation run folder; reuse validated saved grades")
-    p.add_argument("--dry-run", action="store_true", help="Validate inputs and print each judge request; no API calls or writes")
+    p.add_argument("--max-seconds", type=float, default=880, help="Per judge; the endpoint ends requests at ~900 s")
+    p.add_argument("--split-by-problem", action="store_true",
+                   help="One judge request per problem, merged into one exam grade (untested live; for slow settings)")
+    p.add_argument("--resume", type=Path, help="Resume an evaluation run folder; reuse validated saved grades")
+    p.add_argument("--dry-run", action="store_true", help="Validate inputs and print the judge requests; no API calls or writes")
     args = p.parse_args()
     if min(args.max_tokens, args.timeout, args.max_seconds) <= 0:
         p.error("Token and time budgets must be positive")
     answer_path = (args.answers or answer_for_exam(args.exam_dir, args.answer_model)).resolve()
     solution_path = (args.solutions or solution_for_exam(args.exam_dir, args.answer_model)).resolve()
-    answers, answer_hash = load(answer_path)
-    solutions, solution_hash = load(solution_path)
-    if any("question" not in s for s in solutions.values()):
-        raise ValueError("Solution JSON lacks question text; regenerate it with the updated parse_solution_from_png.py")
-    validate_answers({"answers": list(answers.values())}, exam_id=exam_from_path(solution_path))
-    validate_solutions({"answers": list(solutions.values())}, exam_id=exam_from_path(solution_path))
-    for reference in solutions.values():
-        number(reference["max_points"])  # An unknown maximum cannot yield a reliable denominator.
-    extras = sorted(set(answers) - set(solutions))
-    if extras:
-        print(f"Ignoring candidate IDs absent from reference: {extras}", flush=True)
-    has_mc = any(s["type"] == "multiple_choice" for s in solutions.values())
-    mc = compare(answers, solutions, exam_id=exam_from_path(solution_path)) if has_mc else {
-        "awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0}
-    free_refs = [s for s in solutions.values() if s["type"] == "free_response"]
-    if args.questions:
-        unknown = set(args.questions) - {s["question_id"] for s in free_refs}
-        if unknown:
-            raise ValueError(f"Unknown/non-free-response question IDs: {sorted(unknown)}")
-        free_refs = [s for s in free_refs if s["question_id"] in args.questions]
-    requests = [build_request(answers, [reference], args.max_tokens, args.reasoning_effort) for reference in free_refs]
-    print(f"Answers: {answer_path}\nOfficial solutions: {solution_path}")
-    print(f"MC: {mc['awarded_points']:g} / {mc['max_points']:g} points (local)")
-    print(f"Free response: {len(free_refs)} sequential requests; judge {MODEL}; reasoning={args.reasoning_effort}", flush=True)
+    print(f"Answers: {answer_path}\nTranscription: {solution_path}", flush=True)
+    settings = dict(judges=tuple(args.judges), glm_reasoning_effort=args.glm_reasoning_effort,
+                    deepseek_reasoning_effort=args.deepseek_reasoning_effort, split=args.split_by_problem,
+                    max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
     if args.dry_run:
-        print(json.dumps(requests, indent=2, ensure_ascii=False))
+        grade_exam(answer_path, solution_path, Path(), dry_run=True, **settings)
         return 0
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     if args.resume:
@@ -101,147 +265,12 @@ def main() -> int:
         imported = exam_runs(ROOT, generation_model, exam_id_from_folder(args.exam_dir)) / f"imported_{run_id}"
         imported.mkdir(parents=True, exist_ok=False)
         (imported / "answers.json").write_bytes(answer_path.read_bytes())
-        write_json(imported / "import_provenance.json", {"source_path": str(answer_path), "answers_sha256": answer_hash})
+        write_json(imported / "import_provenance.json", {"source_path": str(answer_path), "answers_sha256": load(answer_path)[1]})
         out = imported / "grades" / run_id
-    fingerprint = {
-        "mode": "per_question", "judge_model": MODEL, "reasoning_effort": args.reasoning_effort,
-        "answers_path": str(answer_path), "answers_sha256": answer_hash,
-        "solutions_path": str(solution_path), "solutions_sha256": solution_hash,
-        "max_tokens": args.max_tokens, "timeout_seconds": args.timeout, "max_seconds": args.max_seconds,
-    }
-    if args.questions:
-        fingerprint["question_ids"] = [s["question_id"] for s in free_refs]
-    if args.resume:
-        saved = json.loads((out / "inputs.json").read_text(encoding="utf-8"))
-        if any(saved.get(k) != v for k, v in fingerprint.items()):
-            raise ValueError("Resume inputs/settings differ from this run; use matching settings or start a new run")
-    else:
-        out.mkdir(parents=True, exist_ok=False)
-        write_json(out / "inputs.json", {**fingerprint, "created_utc": datetime.now(timezone.utc).isoformat()})
-    write_json(out / "mc_check.json", mc)
     print(f"Output: {out}", flush=True)
-    free = evaluate_questions(requests, out, free_refs, answers, mc, args.timeout, args.max_seconds)
-    report = summarize(mc, free)
-    expected = number(mc["max_points"]) + sum((number(s["max_points"]) for s in free_refs), Decimal(0))
-    if number(report["total_max_points"]) != expected:
-        raise ValueError("Combined maximum differs from the official solution total")
-    report["scope"] = "selected_free_response_plus_mc" if args.questions else "full_exam"
-    report["full_exam_max_points"] = float(sum((number(s["max_points"]) for s in solutions.values()), Decimal(0)))
-    report["percentage"] = (100 * report["total_awarded_points"] / report["total_max_points"]
-                            if report["total_max_points"] else None)
-    write_json(out / "evaluation.json", report)
-    label = "Selected questions + MC subtotal" if args.questions else "Total"
-    print(f"\n{label}: {report['score']} points")
-    print(f"MC: {report['mc_awarded_points']:g} / {report['mc_max_points']:g}")
-    print(f"Free response: {report['free_response_awarded_points']:g} / {report['free_response_max_points']:g}")
-    if report["provisional"]:
-        print(f"Provisional: human review flagged for {len(report['human_review_question_ids'])} questions.")
+    grade_exam(answer_path, solution_path, out, **settings)
     print(f"Saved: {out / 'evaluation.json'}")
     return 0
-
-
-def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, reasoning_effort: str = "low",
-               max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 1800) -> dict:
-    """Grade a complete exam; reuse only identical per-question grading checkpoints."""
-    from baseline_multimodal_harness.eval_helpers.evaluate_free_response import PROMPT as JUDGE_PROMPT, GRADE_SCHEMA
-    from baseline_multimodal_harness.batch_common import object_hash, save_json
-
-    answers, answer_hash = load(answer_path)
-    solutions, solution_hash = load(solution_path)
-    validate_answers({"answers": list(answers.values())}, exam_id=exam_from_path(solution_path))
-    validate_solutions({"answers": list(solutions.values())}, exam_id=exam_from_path(solution_path))
-    maximum = sum((number(s["max_points"]) for s in solutions.values()), Decimal(0))
-    if maximum <= 0:
-        raise ValueError("An exam needs positive maximum points to compute its percentage")
-    extras = sorted(set(answers) - set(solutions))
-    if extras:
-        print(f"Ignoring candidate IDs absent from reference: {extras}", flush=True)
-    refs = [s for s in solutions.values() if s["type"] == "free_response"]
-    requests = [build_request(answers, [s], max_tokens, reasoning_effort) for s in refs]
-    fingerprint = {"answers_sha256": answer_hash, "solutions_sha256": solution_hash,
-                   "judge_model": MODEL, "reasoning_effort": reasoning_effort, "max_tokens": max_tokens,
-                   "timeout": timeout, "max_seconds": max_seconds,
-                   "prompt_sha256": object_hash(JUDGE_PROMPT), "schema_sha256": object_hash(GRADE_SCHEMA)}
-    input_file = out / "inputs.json"
-    if input_file.exists():
-        if json.loads(input_file.read_text(encoding="utf-8"))["fingerprint"] != fingerprint:
-            raise ValueError("Grading inputs/settings changed; start a new run")
-    else:
-        out.mkdir(parents=True, exist_ok=True)
-        save_json(input_file, {"fingerprint": fingerprint, "answers_path": str(answer_path.resolve()),
-                               "solutions_path": str(solution_path.resolve())})
-    mc = compare(answers, solutions, exam_id=exam_from_path(solution_path)) if any(s["type"] == "multiple_choice" for s in solutions.values()) else {
-        "awarded_points": 0, "max_points": 0, "questions": [], "question_count": 0}
-    save_json(out / "mc_check.json", mc)
-    free = evaluate_questions(requests, out, refs, answers, mc, timeout, max_seconds)
-    report = summarize(mc, free)
-    if number(report["total_max_points"]) != maximum:
-        raise ValueError("Graded maximum differs from official maximum")
-    report.update(ignored_candidate_ids=extras, scope="full_exam", percentage=float(number(report["total_awarded_points"]) / maximum * 100),
-                  full_exam_max_points=float(maximum), judge_model=MODEL, reasoning_effort=reasoning_effort)
-    save_json(out / "evaluation.json", report)
-    print(f"Exam grade: {report['score']} points ({report['percentage']:.2f}%)", flush=True)
-    return report
-
-
-def evaluate_questions(requests: list[dict], out: Path, references: list[dict],
-                       answers: dict[str, dict], mc: dict, timeout: float, max_seconds: float) -> dict:
-    """Checkpoint each validated question; retrying a stopped run keeps prior attempts."""
-    from baseline_multimodal_harness.eval_helpers.evaluate_free_response import validate_grades
-
-    if len(requests) != len(references):
-        raise ValueError("Each reference question needs exactly one request")
-    grades = []
-    maximum = number(mc["max_points"]) + sum((number(s["max_points"]) for s in references), Decimal(0))
-    write_json(out / "progress.json", {"completed": 0, "question_count": len(references),
-                                      "complete": not references, "total_max_points": float(maximum)})
-    for index, (request, reference) in enumerate(zip(requests, references), 1):
-        question_out = out / "questions" / f"{index:02d}"
-        question_out.mkdir(parents=True, exist_ok=True)
-        grade_file = question_out / "grade.json"
-        request_file = question_out / "request.json"
-        label = f"Question {reference['question_id']} — {index}/{len(references)}"
-        if grade_file.exists():
-            if json.loads(request_file.read_text(encoding="utf-8")) != request:
-                raise ValueError("Cached grade request differs from the current prompt or settings")
-            result = json.loads(grade_file.read_text(encoding="utf-8"))
-            validate_grades(result, [reference], answers)
-            print(f"{label}: reusing saved grade", flush=True)
-        else:
-            write_json(request_file, request)
-            attempt = question_out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-            attempt.mkdir(exist_ok=False)
-            print(f"{label}: evaluating", flush=True)
-            candidate = answers.get(reference['question_id'])
-            if candidate is None or not str(candidate.get('answer', '')).strip():
-                from baseline_multimodal_harness.eval_helpers.evaluate_free_response import apply_reference_review_flags
-                result = {'grades': [{
-                    'question_id': reference['question_id'], 'max_points': reference['max_points'],
-                    'awarded_points': 0, 'explanation': 'No matching candidate answer; scored zero locally.',
-                    'partial_credit': [dict(step_index=i, awarded_points=0 if step['points'] is not None else None,
-                                           explanation='No matching candidate answer.')
-                                       for i, step in enumerate(reference['partial_credit'])],
-                    'human_review_reason': '',
-                }]}
-                apply_reference_review_flags(result, [reference])
-                validate_grades(result, [reference], answers)
-                write_json(attempt / 'free_response_grades.json', result)
-                write_json(attempt / 'free_response_provenance.json',
-                           {'status': 'completed', 'mode': 'local_missing_answer_zero', 'api_called': False})
-            else:
-                result = evaluate(request, attempt, [reference], answers, timeout, max_seconds)
-            write_json(grade_file, result)
-        grade = result["grades"][0]
-        grades.append(grade)
-        print(f"  {grade['question_id']}: {grade['awarded_points']:g} / {grade['max_points']:g} points", flush=True)
-        write_json(out / "free_response_grades.json", {"grades": grades})
-        earned = number(mc["awarded_points"]) + sum((number(g["awarded_points"]) for g in grades), Decimal(0))
-        write_json(out / "progress.json", {
-            "completed": index, "question_count": len(references), "complete": index == len(references),
-            "awarded_points_so_far": float(earned), "total_max_points": float(maximum),
-            "completed_question_ids": [g["question_id"] for g in grades],
-        })
-    return {"grades": grades}
 
 
 if __name__ == "__main__":

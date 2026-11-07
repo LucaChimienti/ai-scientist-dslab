@@ -1,4 +1,4 @@
-"""Extract official answers from ordered solution PNGs using GLM 5.3 Flash.
+"""Extract official answers from ordered exam + solution PNGs (batch default: GLM 5.3 Flash, high).
 
 Usage:
   python src/baseline_multimodal_harness/parse_solution_from_png.py --dry-run
@@ -30,6 +30,8 @@ from baseline_multimodal_harness.scoring_rules import is_binary_one_point
 
 SOLUTION_SCHEMA = deepcopy(ANSWER_SCHEMA)
 SOLUTION_SCHEMA["properties"]["grading_notes"] = {"type": "string"}
+SOLUTION_SCHEMA["properties"]["exam_grading_rules"] = {"type": "string"}
+SOLUTION_SCHEMA["properties"]["printed_total_points"] = {"type": ["number", "null"], "minimum": 0}
 _entry = SOLUTION_SCHEMA["properties"]["answers"]["items"]
 _entry["required"] += ["question", "max_points", "partial_credit", "grading_notes"]
 _entry["properties"].update({
@@ -47,6 +49,7 @@ _entry["properties"].update({
         },
     },
     "grading_notes": {"type": "string"},
+    "dependencies": {"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
 })
 _entry["allOf"][0]["then"]["properties"]["partial_credit"] = {"maxItems": 0}
 
@@ -115,14 +118,32 @@ Return one JSON object with an "answers" array, in exam order. Each entry has:
   count alternative methods as cumulative extra credit. If the extracted
   partial-credit points do not sum to max_points, report the discrepancy here
   rather than changing the official marks to force agreement.
+- "dependencies": the question_ids of EARLIER entries whose result this
+  sub-question explicitly uses (e.g. "using your result from (a)", "mit dem
+  Ergebnis aus b)"), in exam order; [] otherwise. Do not infer dependencies
+  from topic similarity alone.
+
+Also return these top-level fields next to "answers":
+- "exam_grading_rules": exam-wide marking rules printed in either document,
+  faithfully transcribed in the original language: follow-through / Folgefehler
+  policy, multiple-choice rules (e.g. several correct options, penalties for
+  wrong marks), rules on units, rounding or alternative methods. "" if none are
+  printed. Do not invent rules and do not put transcription remarks here.
+- "printed_total_points": the total maximum points printed on the exam, as a
+  JSON number, or null if no total is printed. If it differs from the sum of
+  the sub-question maxima, explain the discrepancy in top-level grading_notes.
+- "grading_notes": top-level remarks about the transcription itself (sources,
+  conflicts between documents, limitations); "" if none.
 
 These are available points and official partial-credit rules, not grades
 awarded to a student or model. Example shape (illustrative only):
-{"answers":[{"question_id":"2a","type":"free_response",
+{"exam_grading_rules":"","printed_total_points":2,"grading_notes":"",
+"answers":[{"question_id":"2a","type":"free_response",
 "question":"Original setup and complete sub-question...",
 "answer":"Official worked solution...","max_points":2,
 "partial_credit":[{"description":"Correct setup","points":0.5},
-{"description":"Derivation and final result","points":1.5}],"grading_notes":""}]}
+{"description":"Derivation and final result","points":1.5}],"grading_notes":"",
+"dependencies":[]}]}
 
 Keep each answer attached to its original question identifier, including when
 the solution continues on another page. Copy free-response solution text fully;
@@ -132,6 +153,10 @@ Include each actual sub-question once. Cover sheets and repeated answer-grid
 labels are not additional questions. Put point marks in the dedicated grading
 fields rather than embedding them in answer text. Put the original question
 statement only in "question". Do not include model-generated alternative solutions.
+JSON escaping: inside JSON strings write every LaTeX backslash doubled (\\frac,
+\\nu, \\theta, \\left), because a single backslash before f, n, t, b or r is
+silently read as a control character. Apply this mechanically while writing the
+output; do not plan, list or check the escaping command by command in your reasoning.
 Return valid JSON only, without Markdown fences or commentary.
 """
 
@@ -158,6 +183,17 @@ def validate_solutions(value: dict, *, exam_id: str = "") -> None:
             mismatch = total != Decimal(str(answer["max_points"]))
         if (missing or mismatch) and not answer["grading_notes"].strip():
             raise ValueError(f"{answer['question_id']}: missing/inconsistent points need grading_notes")
+    earlier = set()
+    for answer in value["answers"]:
+        unknown = [d for d in answer.get("dependencies", []) if d not in earlier]
+        if unknown:
+            raise ValueError(f"{answer['question_id']}: dependencies must name earlier question IDs, not {unknown}")
+        earlier.add(answer["question_id"])
+    total = value.get("printed_total_points")
+    maxima = [a["max_points"] for a in value["answers"]]
+    if total is not None and None not in maxima and Decimal(str(total)) != sum((Decimal(str(m)) for m in maxima), Decimal(0)) \
+            and not value.get("grading_notes", "").strip():
+        raise ValueError("printed_total_points differs from the sum of maxima; explain it in top-level grading_notes")
 
 
 def solution_inputs(exam_dir: Path) -> tuple[list[Path], list[str]]:

@@ -43,16 +43,23 @@ Details: `docs/supervisor-message.md`.
 For the multimodal baseline, prepare a benchmark and answer its exams with:
 
 ```bash
+python -u src/baseline_multimodal_harness/prepare_benchmark.py      # steps 1+2 for the EXAMS listed in the script
+# or step by step:
 python src/baseline_multimodal_harness/prepare_solutions.py --exams PhysikI/wq2npp8i PhysikI/60x4y4xe --dry-run
 python -u src/baseline_multimodal_harness/prepare_solutions.py --exams PhysikI/wq2npp8i PhysikI/60x4y4xe
+python -u src/baseline_multimodal_harness/derive_rubrics.py
 python src/baseline_multimodal_harness/run_benchmark.py --list-models
 python -u src/baseline_multimodal_harness/run_benchmark.py --benchmark-file data/prepared_solutions/benchmark_exams.txt --model RCP-AIaaS/zai-org/GLM-5.3-Flash
 ```
 
 Preparation publishes validated solutions in `data/prepared_solutions/` and appends
 successful exam IDs to `benchmark_exams.txt`. Answering sends only ordered exam
-images, one exam per request; each result is then graded (MC locally, free response
-by GLM 5.3). Results and grades live in `data/mulidmodal_hanress_benchmark/`, grouped
+images, one exam per request; each result is then graded by two judges (GLM 5.3
+at low effort and DeepSeek V4.1 Flash 1017 at max), each with its own derived
+partial-credit rubric, in one whole-exam request each (MC included), following
+the external toolkit's prompt; the exam score is the mean of the two. The Swiss AI
+endpoint ends requests at about 900 s (observed), which limits thinking efforts;
+see the harness README. Results and grades live in `data/mulidmodal_hanress_benchmark/`, grouped
 by model, exam, and run. The benchmark score is the mean of each exam's percentage.
 See
 [the batch and evaluation instructions](src/baseline_multimodal_harness/README.md)
@@ -75,7 +82,7 @@ for caching, dry runs, resume, model settings, and output paths.
 | `src/transcribe_exam.py` | two-stage transcription (vision → Markdown, text → structured items) |
 | `src/pdf_mc_answers.py` | deterministic MC gold answers from PDF fonts |
 | `src/validate_items.py` | consistency checks on items files |
-| `src/baseline_multimodal_harness/` | batch solution preparation, multimodal answering, and JSON evaluation |
+| `src/baseline_multimodal_harness/` | benchmark preparation (`prepare_benchmark.py` runs `prepare_solutions.py` transcription + `derive_rubrics.py` per-model partial credit), multimodal answering, and two-judge JSON evaluation |
 | `data/` | git-ignored: `raw/` PDFs, `items/` transcribed items, `results/` later |
 | `external/` | git-ignored: cloned reference repos |
 

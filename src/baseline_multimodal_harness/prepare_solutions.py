@@ -14,7 +14,7 @@ if not __package__:
 from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import exam_pages, run_pngs
-from baseline_multimodal_harness.models import DEFAULT_MODEL, add_generation_args, available_models, require_multimodal, settings_from_args, Settings
+from baseline_multimodal_harness.models import DEEPSEEK, TRANSCRIPTION_MODEL, add_generation_args, available_models, require_multimodal, settings_from_args, Settings
 from baseline_multimodal_harness.parse_solution_from_png import PROMPT, SOLUTION_SCHEMA, solution_inputs
 
 
@@ -35,7 +35,22 @@ def cached_preparation(root: Path, value: str, key: str, renders: dict) -> bool:
         return False
 
 
-def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = DEFAULT_MODEL,
+# DeepSeek: temperature 1.0 / top_p 0.95 as the model card recommends (temperature 0 looped);
+# larger token/time budgets because it reasons long. Note the endpoint ends requests at ~900 s.
+MODEL_DEFAULTS = {DEEPSEEK: dict(reasoning_effort="xhigh", max_tokens=200000, max_seconds=5400,
+                                 temperature=1.0, top_p=0.95)}  # only if --model DeepSeek is chosen explicitly
+
+
+def flag_for_review(root: Path, value: str, entry: dict) -> None:
+    """A failed or invalid transcription is never published; a person must inspect the attempt."""
+    common.save_json(common.prepared_path(root, value).with_name("human_review.json"), {
+        "exam_id": value, "stage": "transcription", "flagged_utc": common.run_id(),
+        "reason": entry.get("error") or entry["error_type"], "attempt": entry.get("attempt"),
+        "action": "Inspect the attempt's response.txt/provenance.json, fix the cause, then rerun "
+                  "prepare_solutions.py for this exam; delete this file once resolved."})
+
+
+def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = TRANSCRIPTION_MODEL,
                   settings: Settings = Settings(), dpi: int = 130,
                   force: bool = False, dry_run: bool = False) -> dict:
     ids = common.unique_ids(ids)
@@ -102,6 +117,7 @@ def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = DEFAULT_MOD
                 common.save_json(destination, data)
                 metadata["answers_sha256"] = common.digest(destination)
                 common.save_json(destination.with_name("provenance.json"), metadata)
+                destination.with_name("human_review.json").unlink(missing_ok=True)
                 entry["status"] = "prepared"
             common.append_manifest(manifest, value)
             entry["answers_path"] = str(common.prepared_path(root, value).resolve())
@@ -111,15 +127,18 @@ def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = DEFAULT_MOD
             common.save_json(summary_path, summary)
             raise
         except Exception as exc:
-            entry.update(status="failed", error_type=type(exc).__name__)
+            entry.update(status="failed", error_type=type(exc).__name__, human_review_required=True)
             if isinstance(exc, (ValueError, OSError)):
                 entry["error"] = str(exc)
             # SDK exceptions can contain request data; keep failure records sanitized.
-            print(f"  Failed: {type(exc).__name__}; continuing", flush=True)
+            if not dry_run:
+                flag_for_review(root, value, entry)
+            print(f"  Failed: {type(exc).__name__}; flagged for human review, not added to the benchmark list", flush=True)
         finally:
             if not dry_run:
                 common.save_json(summary_path, summary)
     summary["status"] = "failed" if any(e["status"] == "failed" for e in summary["exams"]) else "completed"
+    summary["human_review_exams"] = [e["exam_id"] for e in summary["exams"] if e.get("human_review_required")]
     if not dry_run:
         common.save_json(summary_path, summary)
         print(f"Batch summary: {summary_path}")
@@ -129,11 +148,14 @@ def prepare_batch(ids: list[str], *, root: Path = ROOT, model: str = DEFAULT_MOD
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exams", nargs="+", required=True, metavar="COURSE/EXAM")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model", default=TRANSCRIPTION_MODEL)
     parser.add_argument("--dpi", type=int, default=130)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Inspect local PDFs only; no writes or API calls")
     add_generation_args(parser)
+    # Model-specific defaults; explicit flags still win. Other models keep the generic defaults.
+    chosen, _ = parser.parse_known_args()
+    parser.set_defaults(**MODEL_DEFAULTS.get(chosen.model, {}))
     args = parser.parse_args()
     result = prepare_batch(args.exams, model=args.model, settings=settings_from_args(args),
                            dpi=args.dpi, force=args.force, dry_run=args.dry_run)

@@ -1,0 +1,113 @@
+"""Two judges, each with its own rubric; one request per judge; local MC check is a diagnostic only."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from baseline_multimodal_harness import eval as evaluation
+from baseline_multimodal_harness.derive_rubrics import derive
+from baseline_multimodal_harness.eval_helpers.check_mc import compare
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, build_request, judge_settings
+from baseline_multimodal_harness.models import DEEPSEEK, GLM53, Settings
+from baseline_multimodal_harness.rubrics import rubric_path
+
+TRANSCRIPTION = {'exam_grading_rules': 'Folgefehler werden nicht bestraft.', 'answers': [
+    dict(question_id='1a', type='multiple_choice', question='Pick one', answer='b', max_points=1, partial_credit=[], grading_notes=''),
+    dict(question_id='2', type='free_response', question='Derive', answer='Gold', max_points=1, partial_credit=[], grading_notes='')]}
+# Candidate used a different ID spelling for 1a; the judges (mocked) matched it by content.
+ANSWERS = {'answers': [dict(question_id='1_a', type='multiple_choice', answer='b'),
+                       dict(question_id='2', type='free_response', answer='Candidate')]}
+
+
+def judged(free_points):
+    return {'grades': [dict(rubric_item='1a', rubric_name='Multiple choice 1a', max_points=1, awarded_points=1, explanation='b selected'),
+                       dict(rubric_item='2', rubric_name='Free response 2', max_points=1, awarded_points=free_points, explanation='x')],
+            'human_review_recommended': False, 'human_review_reason': ''}
+
+
+class WholeExamGradingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.solution = self.root / 'data/prepared_solutions/PhysikI/abc123/answers.json'
+        self.answer = self.root / 'run/answers.json'
+        for path, value in ((self.solution, TRANSCRIPTION), (self.answer, ANSWERS)):
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(value), encoding='utf-8')
+        with contextlib.redirect_stdout(io.StringIO()):
+            for model in JUDGES:  # no derivation targets: official rubric copied without an API call
+                self.assertEqual(derive('PhysikI/abc123', model, Settings(), root=self.root)['status'], 'no_derivation_needed')
+        self.out = self.root / 'run/grades'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_request_contains_both_documents_manifest_and_exam_rules(self):
+        rubric = rubric_path(self.solution, GLM53)
+        request = build_request('PhysikI/abc123', rubric.read_bytes(), self.answer.read_bytes(), GLM53, judge_settings(GLM53))
+        system, user = (m['content'] for m in request['messages'])
+        self.assertIn('EXAM-SPECIFIC MANIFEST AND POLICIES', system)
+        self.assertIn('Folgefehler werden nicht bestraft.', system)
+        self.assertIn('"rubric_item": "1a"', system)
+        self.assertIn('"Gold"', user)
+        self.assertIn('"1_a"', user)
+        self.assertEqual(request['extra_body'], {'chat_template_kwargs': {'reasoning_effort': 'low'}})  # standard: GLM low
+        self.assertEqual(build_request('PhysikI/abc123', rubric.read_bytes(), self.answer.read_bytes(),
+                                       DEEPSEEK, judge_settings(DEEPSEEK))['extra_body'],
+                         {'chat_template_kwargs': {'reasoning_effort': 100}})
+
+    def test_mean_of_judges_agreement_and_disagreement_flag(self):
+        results = {DEEPSEEK: judged(1), GLM53: judged(0)}
+        def fake(request, out, references, timeout, max_seconds):
+            return json.loads(json.dumps(results[request['model']]))
+        with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out)  # default: one request per exam
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(report['percentage'], 75.0)
+            self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0})
+            self.assertEqual(report['agreement']['exam_percentage_difference'], 50.0)
+            self.assertEqual(report['agreement']['large_disagreement_item_ids'], ['2'])
+            self.assertEqual(report['agreement']['exact_agreement_rate'], 0.5)
+            self.assertTrue(report['judge_disagreement_flag'] and report['provisional'])
+            per_judge = json.loads((self.out / 'RCP-AIaaS__deepseek-ai__DeepSeek-V4.1-Flash-1017/evaluation.json').read_text())
+            self.assertEqual(per_judge['local_mc_check']['awarded_points'], 0)  # 1_a unmatched locally
+            self.assertEqual(per_judge['mc_awarded_points'], 1)               # judge matched it by content
+            self.assertEqual(per_judge['unmatched_candidate_ids'], ['1_a'])
+            again = evaluation.grade_exam(self.answer, self.solution, self.out)
+            self.assertEqual(api.call_count, 2)  # identical saved grades reused
+            self.assertEqual(again['percentage'], 75.0)
+
+    def test_per_problem_requests_are_merged_into_one_exam_grade(self):
+        def fake(request, out, references, timeout, max_seconds):
+            wanted = {r['question_id'] for r in references}
+            self.assertIn('"scope"', request['messages'][0]['content'])
+            full = judged(1)
+            graded = [g for g in full['grades'] if g['rubric_item'] in wanted]
+            reason = 'check 2' if wanted == {'2'} and request['model'] == GLM53 else ''
+            return {'grades': graded, 'human_review_recommended': bool(reason), 'human_review_reason': reason}
+        with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=True)
+            self.assertEqual(api.call_count, 4)  # 2 problems x 2 judges
+            self.assertEqual(report['percentage'], 100.0)
+            glm = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/evaluation.json').read_text())
+            self.assertEqual([g['rubric_item'] for g in glm['grades']], ['1a', '2'])
+            self.assertEqual(glm['human_review_reason'], '[Problem 2] check 2')
+            self.assertTrue(report['provisional'])
+            evaluation.grade_exam(self.answer, self.solution, self.out, split=True)
+            self.assertEqual(api.call_count, 4)  # saved per-problem grades reused
+
+    def test_changed_transcription_invalidates_rubrics(self):
+        data = json.loads(self.solution.read_text())
+        data['answers'][1]['answer'] = 'Changed'
+        self.solution.write_text(json.dumps(data), encoding='utf-8')
+        with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
+            evaluation.grade_exam(self.answer, self.solution, self.out, dry_run=True)
+
+    def test_local_mc_check_unchanged(self):
+        result = compare({'extra': dict(type='multiple_choice', answer='a')},
+                         {'1': dict(type='multiple_choice', answer='b', max_points=2)})
+        self.assertEqual((result['awarded_points'], result['max_points'], result['unexpected_mc_ids']), (0, 2, ['extra']))
