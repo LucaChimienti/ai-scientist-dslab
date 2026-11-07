@@ -1,0 +1,16 @@
+{
+ "version": "v1",
+ "description": "D-PHYS exam benchmark v1: every written exam with an official solution in the 7 downloaded VMP courses. Rubric steps are labelled given (points printed in the official solution) or generated (points split by the transcribing model).",
+ "courses": ["PhysikI", "PhysikII", "PhysikIII", "AllgemeineMechanik", "Elektrodynamik",
+             "MathematischeMethodenderPhysikI", "QuantenmechanikI"],
+ "exam_types": ["Exams", "Old Exams"],
+ "require_official_solution": true,
+ "prompt_version": "t1.2",
+ "dpi": 130,
+ "workers": 4,
+ "max_attempts": 3,
+ "exam_timeout_minutes": 150,
+ "work_dir": "data/dataset/work",
+ "release_dir": "data/dataset/v1",
+ "corrections": "data/dataset/corrections.jsonl"
+}

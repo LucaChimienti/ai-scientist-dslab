@@ -34,3 +34,6 @@ Thumbs.db
 # Claude Code context file (personal)
 CLAUDE.md
 .claude/
+
+# results tables (contain exam-level numbers; shared privately)
+docs/preliminary_results.md

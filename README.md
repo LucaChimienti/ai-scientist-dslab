@@ -37,6 +37,18 @@ Details: `docs/supervisor-message.md`.
    ```
    Model outputs are not bit-reproducible: the **frozen, validated `data/items/` set is shared
    between team members through a private ETH share, not regenerated**.
+   **Dataset v1** (all 120 exams with an official solution, labelled rubrics) is built in one go
+   from `configs/dataset_v1.json` (`docs/dataset.md`):
+   ```bash
+   python -X utf8 src/build_dataset.py transcribe      # resumable, cached per page / problem
+   python -X utf8 src/build_dataset.py release --zip   # -> data/dataset/v1/ + v1.zip
+   ```
+6. **Evaluate:** a model answers all exams (questions only) and the exact-match scorer builds the
+   leaderboard (`docs/evaluation-pipeline.md`):
+   ```bash
+   python -X utf8 src/answer_exams.py --model RCP-AIaaS/openai/gpt-oss-120b --reasoning-effort low --all
+   python -X utf8 src/score_answers.py --all-runs      # -> data/results/leaderboard.md
+   ```
 
 ## Repository map
 
@@ -74,6 +86,8 @@ for caching, dry runs, resume, model settings, and output paths.
 | `docs/vmp-download.md` | exam source (VMP collection), access model, download procedure, what we have |
 | `docs/exam-structure.md` | how the exams and solutions are built; scoring design (exact match + symbolic check + LLM judge) |
 | `docs/transcription-pipeline.md` | PDF → items pipeline, code map, known issues, results per exam |
+| `docs/dataset.md` | dataset v1 build: selection, labels (`rubric_source` given/generated), release layout, corrections |
+| `docs/evaluation-pipeline.md` | answering runner + exact-match scorer, answer contract, scoring rules, leaderboard |
 | `docs/decisions.md` | decision log and open questions |
 | `src/swissai.py` | client for the Swiss AI endpoint (throttle, retry, thinking switch) |
 | `src/swissai_check.py` | capability probe of the endpoint |
@@ -83,7 +97,11 @@ for caching, dry runs, resume, model settings, and output paths.
 | `src/pdf_mc_answers.py` | deterministic MC gold answers from PDF fonts |
 | `src/validate_items.py` | consistency checks on items files |
 | `src/baseline_multimodal_harness/` | benchmark preparation (`prepare_benchmark.py` runs `prepare_solutions.py` transcription + `derive_rubrics.py` per-model partial credit), multimodal answering, and two-judge JSON evaluation |
-| `data/` | git-ignored: `raw/` PDFs, `items/` transcribed items, `results/` later |
+| `src/build_dataset.py` | dataset build: select → transcribe → validate → release (exams, `parts.jsonl`, manifest, datasheet) |
+| `configs/dataset_v1.json` | the dataset v1 recipe (courses, exam types, prompt version, paths) |
+| `src/answer_exams.py` | models answer the exams (questions only), one call per problem, cached per run |
+| `src/score_answers.py` | exact-match scoring (MC, numbers with units, symbolic expressions) + leaderboard |
+| `data/` | git-ignored: `raw/` PDFs, `items/` transcribed items, `results/runs/<run>/` model answers + scores, `results/leaderboard.md` |
 | `external/` | git-ignored: cloned reference repos |
 
 ## Key dates

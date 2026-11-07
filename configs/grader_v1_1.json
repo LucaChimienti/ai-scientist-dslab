@@ -1,0 +1,18 @@
+{
+  "grader_version": "g1.1",
+  "description": "g1.0 with thinking on for the DeepSeek and GLM 5.3 judges (g1.0 GLM often wrote a score that contradicted its own explanation); GLM at reasoning_effort low (at its default max effort a third of the calls ran out of 32k tokens). See docs/grader.md.",
+  "judges": [
+    {"name": "deepseek", "model": "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash", "thinking": true, "only_given": false},
+    {"name": "glm53", "model": "CSCS-Inference/zai-org/GLM-5.3", "thinking": true, "reasoning_effort": "low", "only_given": false},
+    {"name": "gptoss", "model": "RCP-AIaaS/openai/gpt-oss-120b", "reasoning_effort": "medium", "only_given": true}
+  ],
+  "judges_per_answer": 2,
+  "max_tokens": 32000,
+  "temperature": 0.0,
+  "timeout": 900,
+  "retries": 3,
+  "invalid_attempts": 3,
+  "workers": 8,
+  "score_step": 0.5,
+  "exam_notes": "Follow-through credit: when a part uses the result of an earlier part (dependencies), an error carried over from the earlier part is not penalised again; new independent errors are. The student's answer is a typed text solution in Markdown/LaTeX ending with a FINAL ANSWERS block; numerical results within about 2 % of the reference count as correct unless the item says otherwise."
+}
