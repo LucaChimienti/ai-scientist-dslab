@@ -121,6 +121,12 @@ def update_score(summary: dict) -> None:
         if full and completed and all("percentage_strict" in e for e in completed) else None
 
 
+def comparable(fingerprint: dict) -> dict:
+    """The fingerprint without the retry waits, which only change how long a batch waits on rate limits."""
+    policy = {k: v for k, v in fingerprint.get("recovery_policy", {}).items() if k != "transient_waits"}
+    return {**fingerprint, "recovery_policy": policy}
+
+
 def strict_percentage(report: dict, fallback_ids: list[str], maximum: Decimal) -> float:
     """Exam percentage with the parts answered only at fallback effort counted as 0 (mean over judges)."""
     if not fallback_ids:
@@ -163,8 +169,14 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                    "grade_schema_sha256": common.object_hash(GRADE_SCHEMA)}
     if resume:
         summary = json.loads((resume / "summary.json").read_text(encoding="utf-8"))
-        if summary["fingerprint"] != fingerprint:
+        if comparable(summary["fingerprint"]) != comparable(fingerprint):
             raise ValueError("Cannot resume: model, inputs, generation/grading settings, prompt, or schema changed")
+        if summary["fingerprint"] != fingerprint:  # only retry waits differ: they cannot change a score
+            summary.setdefault("fingerprint_updates", []).append(
+                {"utc": common.run_id(), "field": "recovery_policy.transient_waits",
+                 "from": summary["fingerprint"]["recovery_policy"].get("transient_waits"),
+                 "to": fingerprint["recovery_policy"].get("transient_waits")})
+            summary["fingerprint"] = fingerprint
         out = resume
     else:
         out = model_root(root, model, input_mode) / "batches" / common.run_id()

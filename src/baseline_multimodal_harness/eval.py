@@ -22,6 +22,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import sys
+import random
 import time
 
 if not __package__:
@@ -43,7 +44,10 @@ DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam pe
 # requests with HTTP 429 at once, and GLM 5.3 (low) occasionally added a stray field to one
 # grade. Rate-limited or 5xx requests are retried after these waits (seconds); invalid content
 # is sent back with the validation error for a corrected answer, at most CORRECTIONS times.
-TRANSIENT_WAITS = (30, 60, 120, 240)
+# Text runs 2026-11-08, four batches at once: up to ~170 HTTP 429 per batch in 15 min, and a request
+# still rejected after 7.5 min failed its exam. Waits now total ~25 min, each varied by +-25 % so
+# rejected requests do not all retry at the same instant.
+TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
 # Text runs 2026-11-08 (four batches in parallel): a judge request queued by the endpoint got no
 # data for the 180 s read timeout (APITimeoutError); such requests are retried after the same waits.
 # The DeepSeek deployment also closed some streams after 260-400 s without a finish reason
@@ -120,7 +124,7 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
             break
         except Exception as exc:
             if transient(exc) and waits:
-                wait = waits.pop(0)
+                wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
                 print(f"  {model}: {type(exc).__name__} ({label}); retrying in {wait} s", flush=True)
                 time.sleep(wait)
                 continue

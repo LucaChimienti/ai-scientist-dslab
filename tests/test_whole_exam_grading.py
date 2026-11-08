@@ -123,7 +123,7 @@ class WholeExamGradingTests(unittest.TestCase):
                 (out / 'response.txt').write_text('{"grades": []}', encoding='utf-8')
                 raise ValueError('Grade 1: wrong fields')
             return judged(1)
-        with patch.object(evaluation, 'evaluate', side_effect=fake), patch.object(evaluation.time, 'sleep') as sleep,                 contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(evaluation, 'evaluate', side_effect=fake), patch.object(evaluation.time, 'sleep') as sleep, patch.object(evaluation.random, 'uniform', return_value=1.0),                 contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
         self.assertEqual(report['percentage'], 100.0)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], list(evaluation.TRANSIENT_WAITS[:2]))

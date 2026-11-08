@@ -119,6 +119,7 @@ class PerProblemTests(unittest.TestCase):
             return out / "answers.json"
         run = Path(self.tmp.name) / "run"
         with patch.object(per_problem, "run_pngs", side_effect=fake), patch.object(per_problem.time, "sleep") as sleep, \
+                patch.object(per_problem.random, "uniform", return_value=1.0), \
                 contextlib.redirect_stdout(io.StringIO()):
             result = per_problem.answer_exam(self.folder, REFERENCES, run, model=MODEL, settings=per_problem.Settings())
         sleep.assert_called_once_with(per_problem.TRANSIENT_WAITS[0])

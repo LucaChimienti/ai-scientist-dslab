@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import random
 import re
 import statistics
 import time
@@ -74,7 +75,8 @@ Your previous reply could not be used. Return exactly the listed entries, each q
 with its listed type, as one valid JSON object. Double every LaTeX backslash inside JSON strings.
 """
 MAX_ATTEMPTS = 3
-TRANSIENT_WAITS = (30, 60, 120, 240)  # seconds, for HTTP 429 and 5xx; not counted as attempts
+# Seconds, for HTTP 429 and 5xx, each varied by +-25 %; not counted as attempts (see eval.TRANSIENT_WAITS).
+TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
 POLICY = {"version": 2, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
           "time_limit": "one retry at reasoning effort low when the model has an effort control, else attempts",
           "failed_problem": "left unanswered; the judges award 0 for its parts"}
@@ -217,7 +219,7 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             if status is not None and (status == 429 or status >= 500) and waits:
-                wait = waits.pop(0)
+                wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
                 print(f"  Problem {problem['problem_id']}: HTTP {status}; retrying in {wait} s", flush=True)
                 time.sleep(wait)
                 continue
