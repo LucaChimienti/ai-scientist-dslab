@@ -46,7 +46,15 @@ DISAGREEMENT_FLAG_POINTS = 10.0  # percentage points between the judges' exam pe
 TRANSIENT_WAITS = (30, 60, 120, 240)
 # Text runs 2026-11-08 (four batches in parallel): a judge request queued by the endpoint got no
 # data for the 180 s read timeout (APITimeoutError); such requests are retried after the same waits.
+# The DeepSeek deployment also closed some streams after 260-400 s without a finish reason
+# ("Incomplete response: finish_reason=None"); those are retried too. Output cut at max_tokens
+# (finish_reason=length) is not.
 TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "APITimeoutError", "APIConnectionError"}
+
+
+def transient(exc: Exception) -> bool:
+    return type(exc).__name__ in TRANSIENT_ERRORS or (
+        isinstance(exc, ValueError) and str(exc).startswith("Incomplete response: finish_reason=None"))
 CORRECTIONS = 2
 
 
@@ -111,7 +119,7 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
                               settings.timeout, settings.max_seconds)
             break
         except Exception as exc:
-            if type(exc).__name__ in TRANSIENT_ERRORS and waits:
+            if transient(exc) and waits:
                 wait = waits.pop(0)
                 print(f"  {model}: {type(exc).__name__} ({label}); retrying in {wait} s", flush=True)
                 time.sleep(wait)

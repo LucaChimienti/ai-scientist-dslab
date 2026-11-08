@@ -146,11 +146,13 @@ def time_limited(exc: Exception, elapsed: float | None, settings: Settings) -> b
     """The endpoint cut-off, our time budget, or output cut at max_tokens; not invalid content."""
     if isinstance(exc, TimeoutError):
         return True
-    if isinstance(exc, ValueError) and str(exc).startswith("Incomplete response"):
-        return True
-    # The endpoint's ~900 s cut-off arrives as a dropped connection or a read timeout; a quick one
-    # (e.g. a request queued under load without data for the 180 s read timeout) is transport.
-    return type(exc).__name__ in {"APIConnectionError", "APITimeoutError"} and (elapsed or 0) >= settings.max_seconds / 2
+    if isinstance(exc, ValueError) and str(exc).startswith("Incomplete response") and "finish_reason=None" not in str(exc):
+        return True  # output cut at max_tokens
+    # The endpoint's ~900 s cut-off arrives as a dropped connection, a read timeout or a stream
+    # closed without a finish reason; a quick one (a request queued or dropped under load) is transport.
+    dropped = type(exc).__name__ in {"APIConnectionError", "APITimeoutError"} or (
+        isinstance(exc, ValueError) and "finish_reason=None" in str(exc))
+    return dropped and (elapsed or 0) >= settings.max_seconds / 2
 
 
 def completed_attempt(base: Path, validate) -> Path | None:

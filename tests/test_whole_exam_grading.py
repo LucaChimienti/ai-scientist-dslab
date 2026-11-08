@@ -116,6 +116,8 @@ class WholeExamGradingTests(unittest.TestCase):
             sent.append(request['messages'])
             if request['model'] == DEEPSEEK and len(sent) == 1:
                 raise RateLimitError()
+            if request['model'] == DEEPSEEK and len(sent) == 2:  # stream closed by the server: retried
+                raise ValueError('Incomplete response: finish_reason=None')
             if request['model'] == GLM53 and len(sent) == 1:
                 out.mkdir(parents=True)
                 (out / 'response.txt').write_text('{"grades": []}', encoding='utf-8')
@@ -124,8 +126,9 @@ class WholeExamGradingTests(unittest.TestCase):
         with patch.object(evaluation, 'evaluate', side_effect=fake), patch.object(evaluation.time, 'sleep') as sleep,                 contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
         self.assertEqual(report['percentage'], 100.0)
-        sleep.assert_called_once_with(evaluation.TRANSIENT_WAITS[0])
-        self.assertEqual(calls[DEEPSEEK][0], calls[DEEPSEEK][1])  # retried unchanged
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], list(evaluation.TRANSIENT_WAITS[:2]))
+        self.assertEqual(calls[DEEPSEEK][0], calls[DEEPSEEK][2])  # retried unchanged
+        self.assertFalse(evaluation.transient(ValueError('Incomplete response: finish_reason=length')))
         self.assertEqual([m['role'] for m in calls[GLM53][1][-2:]], ['assistant', 'user'])
         self.assertEqual(calls[GLM53][1][-2]['content'], '{"grades": []}')
         self.assertIn('Grade 1: wrong fields', calls[GLM53][1][-1]['content'])
