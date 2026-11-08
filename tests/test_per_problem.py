@@ -204,6 +204,11 @@ class PerProblemTests(unittest.TestCase):
         value = {"answers": [{"question_id": "2a", "type": "free_response", "answer": "k = 3 N/m", "points": 3}]}
         per_problem.problem_validator(problem)(value)
         self.assertEqual(value, {"answers": [{"question_id": "2a", "type": "free_response", "answer": "k = 3 N/m"}]})
+        keyed = {"2a": {"question_id": "2a", "type": "free_response", "answer": "k = 3 N/m"}}
+        per_problem.problem_validator(problem)(keyed)  # entries keyed by ID become the array
+        self.assertEqual(keyed, value)
+        with self.assertRaises(Exception):
+            per_problem.problem_validator(problem)({"2a": "k = 3 N/m"})  # not a complete entry: rejected
 
     def test_map_must_match_reference_ids(self):
         self.write_map()

@@ -132,9 +132,15 @@ ENTRY_FIELDS = {"question_id", "type", "answer"}
 def problem_validator(problem: dict):
     expected = sorted((p["question_id"], p["type"]) for p in problem["parts"])
     def validate(value, *, exam_id: str = "") -> None:
-        # Extra fields in an entry (GLM 5.3 Flash copied the listed "points" into each answer,
-        # text runs 2026-11-08) are dropped before validation; the answer itself is not changed.
-        # run_pngs saves the value after this call, so the saved answers carry the three fields only.
+        # Entries keyed by question ID instead of an "answers" array (Apertus 1.5 70B, text runs
+        # 2026-11-08) become the array when every value is a complete entry. Extra fields in an entry
+        # (GLM 5.3 Flash copied the listed "points") are dropped. The answers themselves are not
+        # changed; run_pngs saves the value after this call, so the saved answers are normalised.
+        if isinstance(value, dict) and "answers" not in value and value and all(
+                isinstance(v, dict) and ENTRY_FIELDS <= set(v) for v in value.values()):
+            entries = list(value.values())
+            value.clear()
+            value["answers"] = entries
         for entry in value.get("answers", []) if isinstance(value, dict) else []:
             if isinstance(entry, dict):
                 for key in set(entry) - ENTRY_FIELDS:
@@ -200,7 +206,7 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
         write_json(base / "problem.json", record)
         return record
     while True:
-        attempt = base / common.run_id()
+        attempt = base / f"{common.run_id()}_{len(attempts) + 1}"  # numbered: the Windows clock is coarse
         attempts.append(str(attempt))
         try:
             result = run_pngs(folder, chosen, attempt, model=model, settings=current, validator=validate,
