@@ -10,10 +10,13 @@ text+figures (transcription plus the problem's figure pages).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 from pathlib import Path
 from decimal import Decimal
 import sys
+import threading
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -141,7 +144,7 @@ def strict_percentage(report: dict, fallback_ids: list[str], maximum: Decimal) -
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
               dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None,
               answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages",
-              effort_fallback: bool = True) -> dict:
+              effort_fallback: bool = True, exam_workers: int = 1) -> dict:
     if answering not in ANSWERING or answer_workers < 1 or input_mode not in per_problem.INPUT_MODES:
         raise ValueError("Invalid answering mode, input mode or worker count")
     if answering == "whole_exam" and input_mode != "pages":
@@ -200,7 +203,19 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     summary["status"] = "running"
     common.save_json(out / "summary.json", summary)
     print(f"Batch folder: {out}", flush=True)
-    for index, (snapshot, entry) in enumerate(zip(snapshots, summary["exams"]), 1):
+    # Exams run `exam_workers` at a time. Each works on its own copy of its summary entry and
+    # publishes it under a lock, so the summary is never written while another exam changes it.
+    lock = threading.Lock()
+
+    def publish(position: int, entry: dict) -> None:
+        with lock:
+            summary["exams"][position] = copy.deepcopy(entry)
+            update_score(summary)
+            common.save_json(out / "summary.json", summary)
+
+    def process(position: int) -> None:
+        index, snapshot = position + 1, snapshots[position]
+        entry = copy.deepcopy(summary["exams"][position])
         value = snapshot["exam_id"]
         folder = root / "data/items" / value
         print(f"Exam {value} — {index}/{len(ids)}", flush=True)
@@ -217,7 +232,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             elif not whole:
                 run_dir = Path(entry.get("answer_dir") or exam_runs(root, model, value, input_mode) / common.run_id())
                 entry.update(answer_dir=str(run_dir.resolve()), status="answering")
-                common.save_json(out / "summary.json", summary)
+                publish(position, entry)
                 references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
                 result = per_problem.answer_exam(folder, references, run_dir, model=model, settings=settings,
                                                  workers=answer_workers, mode=input_mode, effort_fallback=effort_fallback)
@@ -235,7 +250,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 def record_attempt(attempt):
                     entry['attempts'].append(str(attempt.resolve()))
                     entry['status'] = 'answering'
-                    common.save_json(out / 'summary.json', summary)
+                    publish(position, entry)
                 result = run_with_recovery(
                     lambda attempt, prompt: run_pngs(folder, exam_pages(folder), attempt,
                                                      model=model, settings=settings, prompt=prompt),
@@ -255,7 +270,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 report = json.loads(evaluation_file.read_text(encoding="utf-8"))
             else:
                 entry["status"] = "grading"
-                common.save_json(out / "summary.json", summary)
+                publish(position, entry)
                 report = grade_exam(result, Path(snapshot["solution_path"]), grading_dir, **judge)
             awarded, maximum = number(report["total_awarded_points"]), number(report["total_max_points"])
             if report.get("scope") != "full_exam" or maximum != number(snapshot["max_points"]) or awarded > maximum:
@@ -279,15 +294,16 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
         except KeyboardInterrupt:
             entry["status"] = "interrupted"
             summary["status"] = "interrupted"
-            update_score(summary)
-            common.save_json(out / "summary.json", summary)
+            publish(position, entry)
             raise
         except Exception as exc:
             entry.update(status="failed", error_type=type(exc).__name__)
             print(f"  Failed: {type(exc).__name__}; continuing", flush=True)
         finally:
-            update_score(summary)
-            common.save_json(out / "summary.json", summary)
+            publish(position, entry)
+
+    with ThreadPoolExecutor(max(1, min(exam_workers, len(snapshots)))) as pool:
+        list(pool.map(process, range(len(snapshots))))
     summary["status"] = "completed" if all(e["status"] == "completed" for e in summary["exams"]) else "failed"
     update_score(summary)
     common.save_json(out / "summary.json", summary)
@@ -330,6 +346,8 @@ def main() -> int:
     parser.add_argument("--whole-exam-answers", action="store_true",
                         help="Answer each exam in one request with all pages (original baseline) instead of per problem")
     parser.add_argument("--answer-workers", type=int, default=4, help="Problems answered in parallel (default 4)")
+    parser.add_argument("--exam-workers", type=int, default=1,
+                        help="Exams processed at the same time (default 1); does not change scores")
     parser.add_argument("--no-effort-fallback", action="store_true",
                         help="Do not retry a problem at reasoning effort low after a time or token limit")
     parser.add_argument("--input", choices=["pages", "text", "text+figures"], default="pages",
@@ -357,6 +375,7 @@ def main() -> int:
                        answering="whole_exam" if args.whole_exam_answers else "per_problem",
                        answer_workers=args.answer_workers, input_mode=args.input.replace("+", "_"),
                        effort_fallback=not args.no_effort_fallback,
+                       exam_workers=args.exam_workers,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
                                          "split": not args.judge_whole_exam, "workers": args.judge_workers,
