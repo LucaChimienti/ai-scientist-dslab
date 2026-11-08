@@ -126,9 +126,19 @@ def problem_prompt(problem: dict, mode: str = "pages") -> str:
     return text.replace("{problem_text}", problem_text(problem)) if mode != "pages" else text
 
 
+ENTRY_FIELDS = {"question_id", "type", "answer"}
+
+
 def problem_validator(problem: dict):
     expected = sorted((p["question_id"], p["type"]) for p in problem["parts"])
     def validate(value, *, exam_id: str = "") -> None:
+        # Extra fields in an entry (GLM 5.3 Flash copied the listed "points" into each answer,
+        # text runs 2026-11-08) are dropped before validation; the answer itself is not changed.
+        # run_pngs saves the value after this call, so the saved answers carry the three fields only.
+        for entry in value.get("answers", []) if isinstance(value, dict) else []:
+            if isinstance(entry, dict):
+                for key in set(entry) - ENTRY_FIELDS:
+                    del entry[key]
         validate_answers(value, exam_id=exam_id)
         if sorted((a["question_id"], a["type"]) for a in value["answers"]) != expected:
             raise ValueError("Answers must cover exactly the listed question IDs with the listed types")

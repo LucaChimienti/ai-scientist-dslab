@@ -198,6 +198,13 @@ class PerProblemTests(unittest.TestCase):
         self.assertEqual((result["status"], result["fallback"], len(calls)), ("failed", None, per_problem.MAX_ATTEMPTS))
         self.assertEqual(set(calls), {"default"})
 
+    def test_extra_entry_fields_are_dropped_not_rejected(self):
+        self.write_map()
+        problem = json.loads(per_problem.map_path(self.folder).read_text())["problems"][1]
+        value = {"answers": [{"question_id": "2a", "type": "free_response", "answer": "k = 3 N/m", "points": 3}]}
+        per_problem.problem_validator(problem)(value)
+        self.assertEqual(value, {"answers": [{"question_id": "2a", "type": "free_response", "answer": "k = 3 N/m"}]})
+
     def test_map_must_match_reference_ids(self):
         self.write_map()
         with self.assertRaises(ValueError):
