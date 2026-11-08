@@ -61,6 +61,10 @@ def transient(exc: Exception) -> bool:
     return type(exc).__name__ in TRANSIENT_ERRORS or (
         isinstance(exc, ValueError) and str(exc).startswith("Incomplete response: finish_reason=None"))
 CORRECTIONS = 2
+# 2026-11-09, text runs under load: the DeepSeek judge (max effort) reasoned past the 880 s budget on
+# one problem (166k characters). A judge that hits its time limit is retried once with the same
+# settings (it samples, so the retry is a fresh attempt); a second time limit fails the exam visibly.
+TIME_LIMIT_RETRIES = 1
 
 
 def exam_label(solution_path: Path) -> str:
@@ -115,7 +119,7 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
         return check_grades(json.loads(grade_file.read_text(encoding="utf-8")), references)
     part.mkdir(parents=True, exist_ok=True)
     save_json(part / "request.json", request)
-    feedback, waits = [], list(TRANSIENT_WAITS)
+    feedback, waits, time_retries = [], list(TRANSIENT_WAITS), TIME_LIMIT_RETRIES
     print(f"  {model}: grading {len(references)} items ({label})", flush=True)
     while True:  # every attempt keeps its own folder with the exact request sent
         attempt = part / "attempts" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
@@ -124,6 +128,10 @@ def grade_request(request: dict, part: Path, references: list[dict], model: str,
                               settings.timeout, settings.max_seconds)
             break
         except Exception as exc:
+            if isinstance(exc, TimeoutError) and time_retries:
+                time_retries -= 1
+                print(f"  {model}: time limit ({label}); retrying once", flush=True)
+                continue
             if transient(exc) and waits:
                 wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
                 print(f"  {model}: {type(exc).__name__} ({label}); retrying in {wait} s", flush=True)

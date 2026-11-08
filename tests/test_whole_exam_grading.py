@@ -135,6 +135,22 @@ class WholeExamGradingTests(unittest.TestCase):
         saved = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/request.json').read_text())
         self.assertEqual(saved['messages'], calls[GLM53][0])  # cache key stays the uncorrected request
 
+    def test_judge_time_limit_is_retried_once(self):
+        calls = []
+        def fake(request, out, references, timeout, max_seconds):
+            calls.append(request['model'])
+            if request['model'] == DEEPSEEK and calls.count(DEEPSEEK) == 1:
+                raise TimeoutError('Time budget exceeded')
+            return judged(1)
+        with patch.object(evaluation, 'evaluate', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
+        self.assertEqual((calls.count(DEEPSEEK), report['percentage']), (2, 100.0))
+        def always(request, out, references, timeout, max_seconds):
+            raise TimeoutError('Time budget exceeded')
+        with patch.object(evaluation, 'evaluate', side_effect=always), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(TimeoutError):
+                evaluation.grade_exam(self.answer, self.solution, self.root / 'other', split=False)
+
     def test_per_problem_request_is_trimmed_to_problem_and_dependencies(self):
         rubric = {'exam_grading_rules': '', 'answers': [
             dict(question_id='a', problem_id='P1', type='free_response', question='Q', answer='A1', max_points=1,
