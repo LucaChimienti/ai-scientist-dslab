@@ -232,6 +232,15 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
                 current = fallback
                 print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying at reasoning effort low", flush=True)
                 continue
+            # A connection that fails or drops quickly never reached the model (endpoint outage,
+            # 2026-11-08 13:00: every run lost problems in seconds): wait like a rate limit instead
+            # of using up attempts.
+            if (type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "APIError"}
+                    and (attempt_seconds(attempt) or 0) < current.max_seconds / 2 and waits):
+                wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
+                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying in {wait} s", flush=True)
+                time.sleep(wait)
+                continue
             failures += 1
             if failures >= MAX_ATTEMPTS or not (isinstance(exc, (ValueError, ValidationError)) or retryable_api_error(exc)):
                 print(f"  Problem {problem['problem_id']}: failed ({type(exc).__name__}); left unanswered", flush=True)

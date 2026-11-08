@@ -185,6 +185,27 @@ class PerProblemTests(unittest.TestCase):
         again = json.loads((run / "provenance.json").read_text())["problems"][0]
         self.assertEqual((again["reused"], again["effort"], again["answer_seconds"]), (True, "low", 40.0))  # record kept
 
+    def test_quick_connection_failures_wait_instead_of_using_attempts(self):
+        self.write_map()
+        problem = json.loads(per_problem.map_path(self.folder).read_text())["problems"][1]
+        class APIConnectionError(Exception):
+            pass
+        calls = []
+        def fake(folder, pages, out, *, model, settings, validator, prompt, page_labels, require_pages):
+            calls.append(prompt)
+            if len(calls) <= 4:  # an outage: four instant failures
+                raise APIConnectionError()
+            value = {"answers": [{"question_id": "2a", "type": "free_response", "answer": "x"}]}
+            out.mkdir(parents=True)
+            (out / "answers.json").write_text(json.dumps(value))
+            return out / "answers.json"
+        with patch.object(per_problem, "run_pngs", side_effect=fake), patch.object(per_problem.time, "sleep") as sleep, \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = per_problem.answer_problem(self.folder, problem, Path(self.tmp.name) / "o", model=MODEL,
+                                                settings=per_problem.Settings())
+        self.assertEqual((result["status"], result["fallback"], sleep.call_count), ("completed", None, 4))
+        self.assertNotIn("previous reply", calls[-1])  # no attempt was used up
+
     def test_without_effort_control_a_time_limit_uses_the_normal_attempts(self):
         self.write_map()
         problem = json.loads(per_problem.map_path(self.folder).read_text())["problems"][1]
