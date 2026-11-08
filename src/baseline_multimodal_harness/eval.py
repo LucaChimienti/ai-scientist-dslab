@@ -53,7 +53,8 @@ TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
 # The DeepSeek deployment also closed some streams after 260-400 s without a finish reason
 # ("Incomplete response: finish_reason=None"); those are retried too. Output cut at max_tokens
 # (finish_reason=length) is not.
-TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "APITimeoutError", "APIConnectionError"}
+TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "APITimeoutError", "APIConnectionError",
+                    "APIError"}  # a generic server error event in the stream (DeepSeek, 2026-11-08)
 
 
 def transient(exc: Exception) -> bool:
