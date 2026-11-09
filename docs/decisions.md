@@ -132,6 +132,36 @@ Format: date — decision / question — status.
     PhysikIII/bzidfxle completed with a final batch score: `--input text` with gpt-oss-120b (low) 97.0 %,
     `--input text+figures` with Mistral Small 3.2 69.5 %.
 
+- 2026-11-09 — **Text-only evaluation v1 done** (`run_benchmark.py --input text`, 86 exams, 563 problems,
+  2515 parts; four batches in parallel 2026-11-07 23:11 to 2026-11-09 04:00). Local table:
+  `data/results/text_v1/results.md`; batch summaries under `data/mulidmodal_hanress_benchmark/<model>__text/`.
+
+  | Model | Score | DeepSeek / GLM judge | Strict | MC exact match | Unanswered | Fallbacks |
+  |---|---|---|---|---|---|---|
+  | Qwen 3.8 27B (thinking default) | 90.10 % | 91.42 / 88.79 % | 86.19 % | 74.8 % | 1 | 29 (5.2 %) |
+  | GLM 5.3 Flash (high) | 89.56 % | 90.79 / 88.34 % | 88.44 % | 70.1 % | 1 | 10 (1.8 %) |
+  | DeepSeek V4.1 Flash (default 50) | 89.22 % | 91.21 / 87.23 % | 81.89 % | 66.7 % | 7 | 51 (9.1 %) |
+  | Apertus 1.5 70B (no thinking) | 27.42 % | 28.80 / 26.05 % | 27.42 % | 39.7 % | 6 | none (no effort control) |
+
+  - Judges vs exact match on the 531 MC parts: both judges award exactly the exact-match points on
+    99.1–100 % of items for every model (judge validation for MC). The DeepSeek judge scores every model
+    2.5–4 points above the GLM judge; for DeepSeek itself the gap is ~1.5 points larger (possible mild
+    self-preference, report it). No sign of GLM-judge self-preference for GLM 5.3 Flash.
+  - Model failures (scored 0, as designed): Apertus loops (60–120k repeated characters) until the
+    CSCS-Inference deployment closes the stream at ~300 s; the reasoning models sometimes reason past
+    900 s or 65536 tokens even at low effort, mostly on very large problems (e.g. PhysikI/f93frali
+    Aufgabe 1, 20 parts). Harness idea: split very large problems into groups of parts.
+  - The CSCS-Inference deployments close streams at ~300 s: relevant for slow thinkers there (Kimi,
+    GLM 5.2, Apertus-thinking).
+  - Operational fixes made during the runs, none of which changes how answers are scored (commits
+    aff3fbb … 3c944a3): judge retries on read timeouts, dropped connections, streams closed without a
+    finish reason, generic server stream errors and one retry after a judge time limit; rate limits
+    retried for ~25 min with ±25 % jitter; quick connection failures wait instead of using attempts;
+    answer entries with extra fields or keyed by ID are normalised instead of rejected; numbered attempt
+    folders; `--exam-workers` runs several exams of a batch at once. Exams hit by harness or endpoint
+    failures were reset and redone (recorded under `repairs` in the batch summary; superseded files kept);
+    no problem lost to infrastructure remained.
+
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
   marks ("[0.5 Punkte]", "(1)"), so rubrics can be extracted from them. Verify on other
