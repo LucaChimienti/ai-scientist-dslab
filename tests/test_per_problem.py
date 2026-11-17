@@ -21,9 +21,10 @@ EXAM = {"exam_id": "PhysikI/abc", "problems": [
     {"problem_id": "2", "title": "Feder", "context": "", "figure_pages": [], "parts": [
         {"part_id": "2a", "type": "free_response", "points": 3, "figure_pages": [], "question": "Federkonstante?",
          "options": None, "reference_solution": "SECRET-SOLUTION"}]}]}
-TRANSCRIPT = ("<!-- page 1 -->\nDeckblatt\n<!-- page 2 -->\n**Aufgabe 1: Pendel (3.5 Punkte)**\ntext\n"
+TRANSCRIPT = ("<!-- page 1 -->\nDeckblatt\n[FIGURE: ETH logo]\n<!-- page 2 -->\n**Aufgabe 1: Pendel (3.5 Punkte)**\ntext\n"
+              "[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]\n"
               "<!-- page 3 -->\nmore\n<!-- page 4 -->\nend of 1\n**Aufgabe 2: Feder (3 Punkte)**\ntext\n"
-              "<!-- page 5 -->\nmore\n<!-- page 6 -->\nfigure\n")
+              "<!-- page 5 -->\nmore\n<!-- page 6 -->\nfigure\n[FIGURE: Spring with mass m.]\n[FIGURE: Spring with mass m.]\n")
 TOC = {"problems": [{"problem_id": "1", "heading": "**Aufgabe 1: Pendel (3.5 Punkte)**", "points": 3.5},
                     {"problem_id": "2", "heading": "**Aufgabe 2: Feder (3 Punkte)**", "points": 3}]}
 REFERENCES = [{"question_id": "1a", "type": "multiple_choice"}, {"question_id": "1b", "type": "free_response"},
@@ -65,6 +66,12 @@ class PerProblemTests(unittest.TestCase):
         self.assertEqual(data["problems"][0]["parts"][0]["options"], {"a": "2 pi sqrt(l/g)", "b": "pi sqrt(l/g)"})
         self.assertEqual(data["problems"][0]["figure_pages"], [6])
         self.assertNotIn("SECRET-SOLUTION", json.dumps(data))  # question side only
+        self.assertEqual(data["map_version"], "m4")
+        # descriptions from each problem's transcript span and its figure pages (1b: page 6), not the cover's;
+        # duplicates once
+        self.assertEqual([p["figure_descriptions"] for p in data["problems"]],
+                         [["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]", "[FIGURE: Spring with mass m.]"],
+                          ["[FIGURE: Spring with mass m.]"]])
         missing = problem_pages(EXAM, self.work / "absent", 6)  # no transcript: every page
         self.assertEqual(missing["problems"][0]["pages"], [1, 2, 3, 4, 5, 6])
         with self.assertRaises(ValueError):
@@ -129,7 +136,7 @@ class PerProblemTests(unittest.TestCase):
         self.assertEqual((provenance["status"], provenance["failed_problems"], provenance["unanswered_question_ids"]),
                          ("completed", ["2"], ["2a"]))
 
-    def test_text_modes_send_the_transcription_and_only_figure_pages(self):
+    def test_text_mode_sends_the_transcription_with_figure_descriptions_and_no_pages(self):
         self.write_map()
         page_map = json.loads(per_problem.map_path(self.folder).read_text())
         problem = page_map["problems"][0]
@@ -137,19 +144,48 @@ class PerProblemTests(unittest.TestCase):
         def fake(folder, pages, out, *, model, settings, validator, prompt, page_labels, require_pages):
             seen[mode] = ([p.name for p in pages], prompt, require_pages)
             raise ValueError("stop")  # one call is enough to inspect the request
-        for mode in ("text", "text_figures"):
+        for mode in ("text",):
             with patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
                 per_problem.answer_problem(self.folder, problem, Path(self.tmp.name) / mode, model=MODEL,
                                            settings=per_problem.Settings(), mode=mode)
         self.assertEqual(seen["text"][0], [])
         self.assertFalse(seen["text"][2])
-        self.assertEqual(seen["text_figures"][0], ["exam_p06.png"])
         prompt = seen["text"][1]
         for text in ("Problem 1: Pendel (3.5 points)", "Ein Pendel der Laenge l.", "Part [1a] (1 points):",
-                     "(a) 2 pi sqrt(l/g)", "Skizze deuten.", '- "1b": free_response, 2.5 points', "Figures are not shown"):
+                     "(a) 2 pi sqrt(l/g)", "Skizze deuten.", '- "1b": free_response, 2.5 points', "Figures are not shown",
+                     "Figures of this problem (described in words):\n[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"):
             self.assertIn(text, prompt)
-        self.assertNotIn("Federkonstante", prompt)
+        self.assertNotIn("Federkonstante", prompt)  # other problems' text stays out
+        self.assertIn("[FIGURE: Spring with mass m.]", prompt)  # on page 6, which 1b names as its figure page (m4)
         self.assertNotIn("{", prompt.split("Return one JSON")[0].replace("{problem", ""))  # placeholders filled
+
+    def test_figure_description_already_in_the_text_is_not_repeated(self):
+        exam = json.loads(json.dumps(EXAM))
+        exam["problems"][0]["context"] = "Ein Pendel.  [FIGURE: Pendulum of length $l$ at angle [phi] to the   vertical]"
+        exam["problems"][0]["parts"][1]["figure_pages"] = []
+        self.assertEqual(problem_pages(exam, self.work, 6)["problems"][0]["figure_descriptions"], [])
+
+    def test_figure_pages_add_descriptions_outside_the_heading_span(self):
+        exam = json.loads(json.dumps(EXAM))
+        exam["problems"][0]["parts"][1]["figure_pages"] = []
+        self.assertEqual(problem_pages(exam, self.work, 6)["problems"][0]["figure_descriptions"],
+                         ["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"])  # m3 behaviour
+        exam["problems"][1]["figure_pages"] = [2]  # problem 2 names a figure printed before its heading
+        self.assertEqual(problem_pages(exam, self.work, 6)["problems"][1]["figure_descriptions"],
+                         ["[FIGURE: Spring with mass m.]", "[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"])
+
+    def test_text_mode_rejects_a_page_map_without_figure_descriptions(self):
+        self.write_map()
+        data = json.loads(per_problem.map_path(self.folder).read_text())
+        for problem in data["problems"]:
+            del problem["figure_descriptions"]
+        per_problem.map_path(self.folder).write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            per_problem.load_map(self.folder, REFERENCES, "text")
+        per_problem.load_map(self.folder, REFERENCES, "pages")  # page images do not need them
+
+    def test_text_figures_mode_is_gone(self):
+        self.assertEqual(per_problem.INPUT_MODES, ("pages", "text"))
 
     def test_time_limit_retries_once_at_low_effort_then_scores_zero(self):
         self.write_map()

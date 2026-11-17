@@ -4,8 +4,8 @@ Use --benchmark-file data/prepared_solutions/benchmark_exams.txt --model MODEL_I
 --dry-run is entirely local; --list-models makes only a catalogue request.
 Answers one problem per request (per_problem.py; default) or the whole exam in one request
 (--whole-exam-answers, the original baseline). --input chooses what a per-problem request shows:
-pages (page images, default), text (the dataset transcription; text-only models allowed) or
-text+figures (transcription plus the problem's figure pages).
+pages (page images, default) or text (the dataset transcription with figure descriptions; text-only
+models allowed). text+figures was dropped on 2026-11-14.
 """
 from __future__ import annotations
 
@@ -350,8 +350,8 @@ def main() -> int:
                         help="Exams processed at the same time (default 1); does not change scores")
     parser.add_argument("--no-effort-fallback", action="store_true",
                         help="Do not retry a problem at reasoning effort low after a time or token limit")
-    parser.add_argument("--input", choices=["pages", "text", "text+figures"], default="pages",
-                        help="What each problem request shows: page images, the transcribed text, or text plus figure pages")
+    parser.add_argument("--input", choices=["pages", "text"], default="pages",
+                        help="What each problem request shows: page images or the transcribed text")
     parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
                         help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
     parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
@@ -373,7 +373,7 @@ def main() -> int:
     result = benchmark(args.benchmark_file.resolve(), model=args.model, settings=settings_from_args(args),
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
                        answering="whole_exam" if args.whole_exam_answers else "per_problem",
-                       answer_workers=args.answer_workers, input_mode=args.input.replace("+", "_"),
+                       answer_workers=args.answer_workers, input_mode=args.input,
                        effort_fallback=not args.no_effort_fallback,
                        exam_workers=args.exam_workers,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,

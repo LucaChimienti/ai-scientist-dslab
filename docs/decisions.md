@@ -238,6 +238,18 @@ Format: date — decision / question — status.
     English if ≥70 % of German/English function words are English; German problems reach ~0.6, English ones
     0.94+; "mixed" only when problems differ). v2 rebuilt: 22 de / 18 en exams (672 / 596 parts), content
     unchanged. v1 left as released (its evaluation results refer to it); a v1 rebuild would apply the same rule.
+  - 2026-11-15 (Luca): *v2 published for the benchmark with figure descriptions*. `prepare_from_dataset.py`
+    takes `--benchmark-file`; v2 has its own list `data/prepared_solutions/benchmark_v2.txt` (40 exams; the v1
+    list `benchmark_exams.txt` keeps its 86). Page map m4 (adapter d5) also takes the `[FIGURE: ...]` lines on
+    a problem's recorded figure pages, not only between its heading and the next: 256 descriptions in 132 of
+    303 problems (m3: 118 in 63); 663 of the 840 figure-flagged parts get a description. The other 177 have no
+    description in the transcript at all (the vision model did not write one, or the flag comes from figure
+    pages without a figure). Decision: leave them undescribed. It is a known transcription limit, and one of
+    the reasons the page-image mode is the better input. The 26 reused exams' answers.json are unchanged; their
+    page maps moved from m2 to m4 (v1 text-mode results were run with m2/m3 maps).
+  - 2026-11-15 (Luca): *models for v2*: Qwen 3.8 27B, GLM 5.3 Flash, DeepSeek V4.1 Flash, Apertus 1.5 70B,
+    Gemma 4 31B, Nemotron 3 Super 120B, Mistral Small 3.2 24B (7). gpt-oss-120b and Kimi K2.7 are no longer
+    tested. *Third judge*: gpt-oss-120b, beside GLM 5.3 and DeepSeek V4.1 Flash.
   - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
     Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
 

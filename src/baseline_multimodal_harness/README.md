@@ -13,6 +13,8 @@ run any harness:
 
 ```bash
 python -u src/baseline_multimodal_harness/prepare_from_dataset.py                  # 86 exams, no API calls
+# dataset v2 (40 exams) gets its own list; run the benchmark with --benchmark-file data/prepared_solutions/benchmark_v2.txt
+python -u src/baseline_multimodal_harness/prepare_from_dataset.py --dataset data/dataset/v2 --benchmark-file data/prepared_solutions/benchmark_v2.txt
 python -u src/baseline_multimodal_harness/derive_rubrics.py --workers 8           # each judge's partial credit
 python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/zai-org/GLM-5.3-Flash
 ```
@@ -320,21 +322,29 @@ Per-problem output: `<run_id>/problems/<problem>/<attempt>/` as below, then the 
 `<run_id>/answers.json` and `provenance.json`. A resumed batch reuses completed problems.
 
 **Input modes (`--input`).** The same per-problem requests, answer instructions, JSON
-format, checks and judges serve three inputs, so scores differ only by what the model sees:
+format, checks and judges serve two inputs, so scores differ only by what the model sees
+(`text+figures` was dropped on 2026-11-14):
 
 | `--input` | the request shows | models | output folder |
 |---|---|---|---|
 | `pages` (default) | cover page + the problem's pages as images | multimodal | `<model>/` |
-| `text` | the problem as transcribed in dataset v1 (title, context, questions, options); figures not shown | any, text-only included | `<model>__text/` |
-| `text+figures` | the transcription + the exam pages holding the problem's figures (`figure_pages`) | multimodal | `<model>__text_figures/` |
+| `text` | the problem as transcribed in the dataset (title, context, figure descriptions, questions, options); no images | any, text-only included | `<model>__text/` |
 
-The transcription comes from the page map (map version m2), which carries only what a
-student sees. Text-only models in the registry: GLM 5.3, GLM 5.2, Nemotron 3 Super and
+The transcription comes from the page map (map version m4), which carries only what a
+student sees. Since m3 (adapter d4) it also carries `figure_descriptions`: the
+`[FIGURE: ...]` lines the vision model wrote into `exam.md` between the problem's heading and
+the next one, where the structured items dropped them (in dataset v1, 161 of 470 problems with
+figure pages had lost a description that existed in the transcript). Since m4 (adapter d5) it also
+takes the `[FIGURE: ...]` lines on the problem's recorded figure pages (a figure printed before the
+heading or on a shared page; dataset v2: 256 descriptions in 132 of 303 problems instead of 118 in 63).
+Figures the vision model never described stay undescribed (in v2, 177 of the 840 parts flagged as
+having a figure get no description); this is a known transcription gap, and the page modes show the
+figures. Text mode prints them
+after the context and refuses a page map without them (rerun `prepare_from_dataset.py`). Text-only models in the registry: GLM 5.3, GLM 5.2, Nemotron 3 Super and
 gpt-oss-120b (`--reasoning-effort low|medium|high`). Example:
 
 ```bash
 python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/openai/gpt-oss-120b --input text --reasoning-effort low
-python -u src/baseline_multimodal_harness/run_benchmark.py --model RCP-AIaaS/zai-org/GLM-5.3-Flash --input text+figures
 ```
 
 `src/answer_exams.py` (prompt a1.1, short final answers for exact matching on dataset v0)

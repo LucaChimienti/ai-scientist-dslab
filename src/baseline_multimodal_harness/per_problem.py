@@ -1,14 +1,15 @@
-"""Answer an exam one problem per request, from page images, transcribed text, or text plus figures.
+"""Answer an exam one problem per request, from page images or transcribed text.
 
 The page map data/items/<course>/<stem>/problem_pages.json (written by prepare_from_dataset.py)
 holds question-side data only: problem titles, page numbers, part IDs, types and points, and the
-problem as transcribed in the dataset (context, questions, options, figure pages). Input modes:
-  pages         cover page + the problem's pages as images (multimodal models)
-  text          the transcribed problem only, no images (any model, text-only included)
-  text_figures  the transcribed problem + the exam pages holding its figures (multimodal models)
-All modes share the answer instructions, the JSON answer format and the checks, so their scores
-differ only by input. Each problem is a separate run_pngs request, several at a time, and must
-answer exactly the listed IDs with the listed types, so answers carry the dataset's IDs.
+problem as transcribed in the dataset (context, questions, options, figure pages, figure
+descriptions). Input modes:
+  pages  cover page + the problem's pages as images (multimodal models)
+  text   the transcribed problem with its figure descriptions, no images (any model, text-only included)
+(text+figures was dropped on 2026-11-14.) Both modes share the answer instructions, the JSON answer
+format and the checks, so their scores differ only by input. Each problem is a separate run_pngs
+request, several at a time, and must answer exactly the listed IDs with the listed types, so answers
+carry the dataset's IDs.
 
 Failures: rate limits and server errors are retried after waits. A time or token limit (the
 endpoint's ~900 s cut-off, our time budget, or output cut at max_tokens) is retried once at
@@ -39,7 +40,7 @@ from baseline_multimodal_harness.baseline_png_harness import exam_pages, run_png
 from baseline_multimodal_harness.models import Settings, lower_effort
 from baseline_multimodal_harness.recovery import retryable_api_error
 
-INPUT_MODES = ("pages", "text", "text_figures")
+INPUT_MODES = ("pages", "text")
 INTRO = {
     "pages": """Answer Problem {problem} of the physics exam shown in the attached page images.
 The images are the exam's cover page and the pages of this problem, in original page order; they
@@ -48,9 +49,6 @@ diagrams, and answer options directly from the images.""",
     "text": """Answer Problem {problem} of a physics exam, transcribed below.
 Figures are not shown; where the text contains a bracketed figure description, rely on it and on
 the problem text, make the most reasonable assumption if something is missing, and still answer.""",
-    "text_figures": """Answer Problem {problem} of a physics exam, transcribed below. The exam pages that
-contain this problem's figures are attached as images in page order; they may also show other
-problems, which you must not answer. If no image is attached, the problem has no figure.""",
 }
 INSTRUCTIONS = r"""Return one JSON object with an "answers" array containing exactly these entries, in this order,
 with each question_id and type copied exactly:
@@ -103,6 +101,8 @@ def load_map(folder: Path, references: list[dict], mode: str = "pages") -> dict:
         raise ValueError("Page map does not fit the rendered exam pages")
     if mode != "pages" and any("question" not in p for problem in data["problems"] for p in problem["parts"]):
         raise ValueError("Page map has no problem text; rerun prepare_from_dataset.py")
+    if mode != "pages" and any("figure_descriptions" not in problem for problem in data["problems"]):
+        raise ValueError("Page map has no figure descriptions (map before m3); rerun prepare_from_dataset.py")
     return data
 
 
@@ -113,6 +113,8 @@ def problem_text(problem: dict) -> str:
              + f" ({points:g} points)", ""]
     if problem.get("context", "").strip():
         lines += [problem["context"].strip(), ""]
+    if problem.get("figure_descriptions"):
+        lines += ["Figures of this problem (described in words):"] + problem["figure_descriptions"] + [""]
     for part in problem["parts"]:
         lines.append(f"Part [{part['question_id']}] ({part['max_points']:g} points):")
         lines.append(part["question"].strip())
@@ -194,7 +196,7 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
         return {**record, "status": "completed", "reused": True,
                 "answers": json.loads(previous.read_text(encoding="utf-8"))["answers"]}
     pages = exam_pages(folder)
-    shown = {"pages": problem["pages"], "text": [], "text_figures": problem.get("figure_pages", [])}[mode]
+    shown = {"pages": problem["pages"], "text": []}[mode]
     chosen = [pages[n - 1] for n in shown]
     labels = [f"Exam page {n}/{len(pages)}" for n in shown]
     prompt, waits, failures, attempts = problem_prompt(problem, mode), list(TRANSIENT_WAITS), 0, []
@@ -276,7 +278,7 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
     started, clock = datetime.now(timezone.utc).isoformat(), time.monotonic()
     def one(item):
         problem, name = item
-        shown = {"pages": problem["pages"], "text": [], "text_figures": problem.get("figure_pages", [])}[mode]
+        shown = {"pages": problem["pages"], "text": []}[mode]
         print(f"  Problem {problem['problem_id']}: {len(problem['parts'])} parts, pages {shown}", flush=True)
         return answer_problem(folder, problem, run_dir / "problems" / name, model=model, settings=settings,
                               mode=mode, effort_fallback=effort_fallback)

@@ -4,13 +4,14 @@ Usage:
   python -u src/baseline_multimodal_harness/prepare_from_dataset.py --dry-run
   python -u src/baseline_multimodal_harness/prepare_from_dataset.py                       # every eligible exam
   python -u src/baseline_multimodal_harness/prepare_from_dataset.py --exams PhysikI/f93frali
+  python -u src/baseline_multimodal_harness/prepare_from_dataset.py --dataset data/dataset/v2 --benchmark-file data/prepared_solutions/benchmark_v2.txt
 
 Reads data/dataset/v1/exams/<course>/<stem>.json (built by src/build_dataset.py) and writes, per exam:
   data/prepared_solutions/<course>/<stem>/answers.json   the official reference in the harness format
   data/prepared_solutions/<course>/<stem>/provenance.json
   data/items/<course>/<stem>/pages/exam_pNN.png          exam pages rendered from data/raw/vmp (image harnesses)
   data/items/<course>/<stem>/problem_pages.json          question-only page map for per-problem answering
-and appends the exam to data/prepared_solutions/benchmark_exams.txt.
+and appends the exam to data/prepared_solutions/benchmark_exams.txt (or the --benchmark-file list).
 
 Exams with a selection_rule (students answer only a subset of the problems) are skipped: the exam
 percentage divides by every item. Rubric steps: only `given` steps (points printed in the official
@@ -22,11 +23,16 @@ one point without given steps are scored 0 or full marks. No API calls.
 The page map lists, per problem, the exam pages a per-problem request shows (cover page, the page of
 the problem's heading through the page where the next problem starts, and the figure pages the
 dataset records) with the part IDs, types and points, and the problem as transcribed (title,
-context, each part's question and options, figure pages) for the text input modes. It holds no
-solution content: only the dataset fields a student sees. Headings are
-located as the dataset build located them: the cached table of contents (toc_exam.json) searched in
-the page-marked exam transcript (exam.md) of data/dataset/work/<course>/<stem>/. A problem whose
-heading is not found is shown every page.
+context, each part's question and options, figure pages) for the text input. It also carries the
+problem's figure descriptions: the "[FIGURE: ...]" lines the vision model wrote into the exam
+transcript between this problem's heading and the next one (map m3) and, since m4, on the figure pages
+the dataset records for the problem (a figure printed before the heading or on a shared figure page),
+where the structured items dropped them. Figures the vision model did not describe stay undescribed
+(known transcription gap; the page modes show them). It holds no solution content: only the dataset
+fields and exam-transcript lines a student sees. Headings are located as the dataset build located
+them: the cached table of contents (toc_exam.json) searched in the page-marked exam transcript
+(exam.md) of data/dataset/work/<course>/<stem>/. A problem whose heading is not found is shown every
+page.
 """
 from __future__ import annotations
 
@@ -45,11 +51,13 @@ from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.mc_policy import mc_labels
 
-ADAPTER_VERSION = "d3"  # d2: adds the problem page map; d3: the map carries the problem text
-PAGE_MAP_VERSION = "m2"
+ADAPTER_VERSION = "d5"  # d2: adds the problem page map; d3: the map carries the problem text; d4: figure descriptions
+# d5: also from the problem's figure pages
+PAGE_MAP_VERSION = "m4"
 DEFAULT_DATASET = ROOT / "data/dataset/v1"
 DEFAULT_WORK = ROOT / "data/dataset/work"
 PAGE_MARK = re.compile(r"<!-- page (\d+) -->")
+FIGURE_MARK = "[FIGURE:"
 NOTE_GENERATED = ("No official point marks for this part in the solution; partial credit is derived "
                   "separately by each judge.")
 NOTE_MIXED = ("Only some steps carry official point marks in the solution; the remaining points are "
@@ -117,9 +125,26 @@ def heading_offsets(md: str, toc: list[dict]) -> dict[str, int]:
     return found
 
 
+def figure_descriptions(span: str, problem: dict) -> list[str]:
+    """The "[FIGURE: ...]" lines of a problem's transcript span that its structured text does not already hold."""
+    shown = " ".join([problem.get("context") or ""] + [part["question"] + " " + " ".join(map(str, (part.get("options") or {}).values()))
+                                                      for part in problem["parts"]])
+    flat = lambda text: " ".join(text.split())
+    found = []
+    for line in span.splitlines():
+        start = line.find(FIGURE_MARK)
+        end = line.rfind("]")
+        if start < 0 or end < start:
+            continue
+        text = line[start:end + 1].strip()
+        if flat(text) not in flat(shown) and text not in found:
+            found.append(text)
+    return found
+
+
 def problem_pages(exam: dict, work: Path, page_count: int) -> dict:
-    """Question-only page map: per problem its pages, part IDs, types and points."""
-    offsets, marks = {}, []
+    """Question-only page map: per problem its pages, part IDs, types, points, text and figure descriptions."""
+    offsets, marks, md = {}, [], ""
     if (work / "exam.md").exists() and (work / "toc_exam.json").exists():
         md = (work / "exam.md").read_text(encoding="utf-8")
         marks = [(m.start(), int(m.group(1))) for m in PAGE_MARK.finditer(md)]
@@ -127,22 +152,26 @@ def problem_pages(exam: dict, work: Path, page_count: int) -> dict:
             raise ValueError(f"Transcript has {marks[-1][1]} pages, the rendered exam {page_count}")
         offsets = heading_offsets(md, json.loads((work / "toc_exam.json").read_text(encoding="utf-8"))["problems"])
     page_at = lambda offset: max([page for start, page in marks if start <= offset], default=1)
+    ends = [start for start, _ in marks[1:]] + [len(md)]
+    page_text = {page: md[start:end] for (start, page), end in zip(marks, ends)}
     starts = sorted(offsets.values())
     problems = []
     for problem in exam["problems"]:
         offset = offsets.get(problem["problem_id"])
         if offset is None:
-            pages, source = set(range(1, page_count + 1)), "all_pages"
+            pages, source, span = set(range(1, page_count + 1)), "all_pages", ""
         else:
             later = [s for s in starts if s > offset]
             pages = set(range(page_at(offset), (page_at(later[0]) if later else page_count) + 1)) | {1}
-            source = "heading"
+            source, span = "heading", md[offset:later[0] if later else len(md)]
         figures = {*problem.get("figure_pages", []), *(p for part in problem["parts"] for p in part.get("figure_pages", []))}
         pages |= {p for p in figures if 1 <= p <= page_count}
         problems.append({"problem_id": problem["problem_id"], "title": problem.get("title") or "",
                          "pages": sorted(pages), "pages_source": source,
                          "figure_pages": sorted(p for p in figures if 1 <= p <= page_count),
                          "context": problem.get("context") or "",
+                         "figure_descriptions": figure_descriptions(
+                             "\n".join([span] + [page_text.get(p, "") for p in sorted(figures)]), problem),
                          "parts": [{"question_id": part["part_id"], "type": part["type"], "max_points": number(part["points"]),
                                     "question": part["question"],
                                     "options": {k.lower(): v for k, v in (part.get("options") or {}).items()}}
@@ -155,7 +184,7 @@ def dataset_exams(dataset: Path) -> list[str]:
 
 
 def publish(value: str, dataset: Path, *, root: Path = ROOT, dpi: int = 130, dry_run: bool = False,
-            work: Path = DEFAULT_WORK) -> dict:
+            work: Path = DEFAULT_WORK, benchmark_file: Path | None = None) -> dict:
     source = dataset / "exams" / f"{common.exam_id(value)}.json"
     exam = json.loads(source.read_text(encoding="utf-8"))
     entry = {"exam_id": value}
@@ -192,7 +221,7 @@ def publish(value: str, dataset: Path, *, root: Path = ROOT, dpi: int = 130, dry
                           "map_version": PAGE_MAP_VERSION},
         "answers_sha256": common.digest(destination), "published_utc": datetime.now(timezone.utc).isoformat()})
     destination.with_name("human_review.json").unlink(missing_ok=True)
-    common.append_manifest(destination.parent.parent.parent / "benchmark_exams.txt", value)
+    common.append_manifest(benchmark_file or destination.parent.parent.parent / "benchmark_exams.txt", value)
     return {**entry, "status": "unchanged" if unchanged else "published"}
 
 
@@ -203,12 +232,15 @@ def main() -> int:
     parser.add_argument("--exams", nargs="+", metavar="COURSE/EXAM", help="Default: every exam in the release")
     parser.add_argument("--dpi", type=int, default=130, help="Exam page rendering (the dataset used 130)")
     parser.add_argument("--dry-run", action="store_true", help="Convert and validate only; no writes")
+    parser.add_argument("--benchmark-file", type=Path, default=None,
+                        help="Exam list to append to (default data/prepared_solutions/benchmark_exams.txt, the v1 list)")
     args = parser.parse_args()
     ids = common.unique_ids(args.exams) if args.exams else dataset_exams(args.dataset)
     results = []
     for value in ids:
         try:
-            result = publish(value, args.dataset, dpi=args.dpi, dry_run=args.dry_run, work=args.work)
+            result = publish(value, args.dataset, dpi=args.dpi, dry_run=args.dry_run, work=args.work,
+                             benchmark_file=args.benchmark_file)
         except (ValueError, OSError, KeyError) as exc:
             result = {"exam_id": value, "status": "failed", "error": str(exc)}
         results.append(result)

@@ -17,7 +17,7 @@ def benchmark_root(root: Path) -> Path:
 
 
 def model_root(root: Path, model: str, input_mode: str = "pages") -> Path:
-    """Page-image runs keep the plain model folder; text inputs get <model>__text / <model>__text_figures."""
+    """Page-image runs keep the plain model folder; text runs get <model>__text."""
     return benchmark_root(root) / (model_slug(model) + ("" if input_mode == "pages" else f"__{input_mode}"))
 
 
