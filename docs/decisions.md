@@ -162,6 +162,85 @@ Format: date — decision / question — status.
     failures were reset and redone (recorded under `repairs` in the batch summary; superseded files kept);
     no problem lost to infrastructure remained.
 
+- 2026-11-14 — **Dataset v2: 40 exams with MSc** (Luca with Devos; frozen for now, to be confirmed with Joan).
+  Config `configs/dataset_v2.json` (explicit exam list), release to `data/dataset/v2/`.
+  - *Why*: the 86 v1 exams are all BSc, 56 % first-year (Physik I/II), all German; the three strong text
+    models score ~90 %. Aim: ~40 exams over all study years plus MSc, cheaper harness experiments.
+  - *Composition*: BSc 1st year 10 (Physik I 5, Physik II 5), 2nd year 12 (Physik III, Allgemeine Mechanik,
+    Mathematische Methoden I, Elektrodynamik 3 each), 3rd year 10 (QM I 4, Kern- und Teilchenphysik 3,
+    Festkörperphysik 2), MSc 8 (General Relativity 4, Quantum Optics 2, QFT I 1, Statistical
+    Physics 1). About 27 German, 13 English exams; 12 from 2023–2026.
+  - *BSc selection* (26 of the 86 v1 exams, transcriptions reused unchanged): (1) drop the 25 exams with a
+    suspect MC answer key (all three strong text v1 models give the same non-official answer on at least
+    one MC item; 56 items; likely transcription or answer-key errors, e.g. option labels 1–4 vs a–d); stated
+    as a pre-selection rule, it also removes some hard but correct items (limitation); (2) skip Old Exams and
+    practice exams; (3) per course prefer a high share of printed rubric points, then professor coverage,
+    then recency. Split 5/5/3/3/3/3/4 chosen by Luca.
+  - *MSc / 3rd year*: VMP catalogue of all 76 physics categories (2026-11-14): most MSc courses are examined
+    orally (only transcripts). Only 8 MSc written exams have an official solution, all taken. 3rd-year exams
+    chosen from Kern- und Teilchenphysik (6 usable; 4 taken), Festkörperphysik (3; 2 taken); the Dissertori FS16
+    scan (no text layer) is excluded. Written exams without official solution were downloaded but are not
+    used (no model-made gold answers). Spares: Kern/Teilchen `50gtop7x`, Festkörper `mqk25cuv`.
+  - *Rubrics* (Luca): **model-derived point splits are accepted** where the exam prints none, including
+    sub-problem maxima when only problem totals are printed (GR HS19/FS20, Kern/Teilchen FS21); several
+    judges each derive their own and the average dampens one model's bias. Consistent with the v1 adapter:
+    part maxima come from the dataset (printed, or split by the transcribing model when only problem totals
+    are printed); step splits without printed points are derived by each judge. No adapter change needed.
+  - *QM II FS26* (`nuxv1knl`) **swapped for Kern/Teilchen FS22** (`txo1vhcm`, Soter): its only PDF is the
+    official solution (same file uploaded as exam and solution), so `pages` / `text+figures` would show the
+    worked solution; dropping it keeps all three input modes on the same 40 exams.
+  - *Figure descriptions* (found 2026-11-14 in v1): page transcripts carry one-sentence `[FIGURE: …]` lines,
+    but structuring often drops them from the item text that text mode sends. Of 470 v1 problems with
+    figure pages, 181 keep a description, up to 161 lost one that exists in `exam.md`, 128 have none.
+    The text v1 results are therefore "text with partial figure descriptions" (report it). Decision (Luca):
+    for v2, re-attach the existing descriptions from `exam.md` to each problem deterministically (no new
+    vision pass).
+    Implemented 2026-11-14 in the adapter (d4, page map m3): `figure_descriptions` = the `[FIGURE: ...]` lines
+    of `exam.md` between the problem's heading and the next one that the item text does not already hold;
+    text mode prints them after the context and refuses older maps. On the 94 v1 exams: of 412 problems with
+    figure pages, 167 already had a description, 145 gain one, 100 still have none; all headings found.
+  - Decided (Luca): **`text+figures` input mode dropped** (code, CLI and README); modes are `pages` and `text`.
+  - *Transcription fixes during the v2 run* (2026-11-14): (1) the structuring last resort
+    `DeepSeek-V4.1-Flash` now returns 503 "No provider found" on the endpoint; switched to
+    `DeepSeek-V4.1-Flash-1017` (one exam had failed on it). (2) The Kern/Teilchen MC exams (and Quantum
+    Optics) print dotted answer lines; Gemma and Qwen copy the dots until `max_tokens` and drop the next
+    question (Kern/Teilchen FS21 lost 6 of 18 MC questions: problems summed to 75.5 of 90.5 points), and the
+    loop detector missed it (one dot run is one "word"). `render_pages` now removes dot-only text spans
+    before rendering (`drop_dot_leaders`; text only, nothing painted, no other word lost on any of the 105
+    affected pages, all in new exams) and `looks_degenerate` flags any run of 200 identical characters.
+    (3) Page 3 of all 4 Kern/Teilchen exams is the PDG Clebsch-Gordan table (1246 words of coefficients);
+    Gemma loops on it and a model-read table would carry unverifiable numbers, so it is replaced by one
+    fixed `[FIGURE: ...]` line that names the table and says it was not transcribed.
+    (4) *Kern/Teilchen answer keys*: the four exams are auto-multiple-choice (AMC) sheets whose solution fills
+    the correct boxes black; Gemma misreads them (no tick or, silently, a wrong one). `pdf_mc_answers.amc_boxes`
+    reads the filled boxes from the PDF vector graphics (no model); checked on FS21/FS22/FS23: every MC
+    question has the same number of boxes in exam and solution, at least one filled, and the option texts
+    match pairwise (overlap 1.0). The structuring prompt gets the key as option positions (open models only)
+    and `apply_amc_answers` sets it after structuring, matching options by text (else printed order); the
+    "ambiguous" complaint box is removed from the options. FS17 (`lfnwh7pw`) does not line up (its solution
+    is laid out differently) and is **replaced by Festkörper HS23 `mqk25cuv`** (Luca, 2026-11-14).
+    (5) *Points only in the solution* (Luca: yes): when the exam prints no points but the official solution
+    does (Festkörper HS23 `gdcrhffv`), part points and the total come from the solution, with a note.
+    (6) *Solution and exam point scales differ* (Statistical Physics FS26: solution steps sum to 20 / 33 where
+    the exam prints 18 / 25): when every structuring model fails, `rescale_points` keeps the solution's
+    relative step points and scales them to the exam's problem total (factor 0.5–2 only), with a note in
+    `transcription_notes`. Decided by Claude overnight under Luca's go-ahead; review.
+    (7) *AMC split*: the table-of-contents model skipped and renumbered the many short "Question N" items
+    (FS21: 18 of 27 found); for AMC sheets the split is now deterministic (`amc_toc`: first "Question N" line
+    per N), and the structuring hint says each boxed question is one MC part. (8) *Kern/Teilchen FS23*: Gemma
+    read the italic point values of Questions 1–3 as "β"; corrected in the page transcripts from the PDF text
+    layer (3, 2, 2 points; cover total 98).
+    Luca's rule for tonight: if 2–3 exams cannot be made to work, drop them (37–38 exams is fine).
+  - 2026-11-15 (Luca: fix): *language and exam_id labels set at release*. The header model labelled 120 of 124
+    exams "de" (in v2 18 English exams, all of GR, QFT, Quantum Optics, Kern/Teilchen, Physik III), and wrote
+    3 v2 `exam_id`s with umlauts/spaces that did not match their file paths. `build_dataset.py release` now
+    takes `exam_id` from the config and sets `language` from the question text (`exam_language`: per problem,
+    English if ≥70 % of German/English function words are English; German problems reach ~0.6, English ones
+    0.94+; "mixed" only when problems differ). v2 rebuilt: 22 de / 18 en exams (672 / 596 parts), content
+    unchanged. v1 left as released (its evaluation results refer to it); a v1 rebuild would apply the same rule.
+  - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
+    Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
+
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
   marks ("[0.5 Punkte]", "(1)"), so rubrics can be extracted from them. Verify on other

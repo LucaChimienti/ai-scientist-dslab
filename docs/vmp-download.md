@@ -26,6 +26,7 @@ python src/vmp_download.py --catalogue --slugs PhysikI PhysikII     # exam lists
 python src/vmp_download.py --download --slugs PhysikI --dry-run     # show what would be fetched
 python src/vmp_download.py --download --slugs PhysikI               # fetch exam + solution PDFs
 python src/vmp_download.py --download --all-physics                 # every physics-like category
+python src/vmp_download.py --download --skip-transcripts --slugs GeneralRelativity   # written exams only, no oral protocols
 ```
 Downloads are resumable (existing files skipped), rate-limited (0.5 s), and recorded in
 `data/raw/vmp/manifest.jsonl` with sha256. Per-exam API metadata is saved next to each PDF.

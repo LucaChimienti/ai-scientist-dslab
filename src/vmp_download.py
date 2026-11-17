@@ -195,6 +195,8 @@ def main(argv=None) -> int:
     p.add_argument("--all-physics", action="store_true", help="select every category matching --physics-regex")
     p.add_argument("--physics-regex", default=DEFAULT_PHYSICS_REGEX)
     p.add_argument("--dry-run", action="store_true", help="with --download: only print what would be fetched")
+    p.add_argument("--skip-transcripts", action="store_true",
+                   help="with --download: skip oral-exam protocols (examtype Transcripts)")
     a = p.parse_args(argv)
     if not (a.list or a.catalogue or a.download):
         p.error("choose --list, --catalogue and/or --download")
@@ -215,6 +217,8 @@ def main(argv=None) -> int:
     print(f"selected {len(cats)} categories: {', '.join(c['slug'] for c in cats)}", file=sys.stderr)
     rows = cmd_catalogue(cli, cats) if (a.catalogue or a.download) else []
     if a.download:
+        if a.skip_transcripts:
+            rows = [r for r in rows if r.get("examtype") != "Transcripts"]
         cmd_download(cli, rows, a.dry_run)
     return 0
 
