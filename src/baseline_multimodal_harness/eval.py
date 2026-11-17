@@ -253,6 +253,7 @@ def mc_exact_match(answer_path: Path, solutions: dict, reports: dict[str, dict])
 
 def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tuple[str, ...] = JUDGES,
                glm_reasoning_effort: str = JUDGE_EFFORT["glm"], deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
+               gpt_oss_reasoning_effort: str = JUDGE_EFFORT["gpt_oss"],
                max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880,
                split: bool = True, workers: int = 4, dry_run: bool = False) -> dict:
     """Grade with every judge (in parallel), then combine: mean of exam percentages plus agreement metrics."""
@@ -264,7 +265,8 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tup
         raise ValueError("An exam needs positive maximum points to compute its percentage")
     def grade_judge(model: str) -> dict:  # each judge writes only its own folder
         settings = judge_settings(model, glm_reasoning_effort=glm_reasoning_effort,
-                                  deepseek_reasoning_effort=deepseek_reasoning_effort, max_tokens=max_tokens,
+                                  deepseek_reasoning_effort=deepseek_reasoning_effort,
+                                  gpt_oss_reasoning_effort=gpt_oss_reasoning_effort, max_tokens=max_tokens,
                                   timeout=timeout, max_seconds=max_seconds)
         return grade_with_judge(answer_path, rubrics.rubric_path(solution_path, model), solution_path,
                                 out / model_slug(model), model, settings, split=split, workers=workers, dry_run=dry_run)
@@ -322,6 +324,8 @@ def main() -> int:
                    help="GLM 5.3 judge only")
     p.add_argument("--deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
                    help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
+    p.add_argument("--gpt-oss-reasoning-effort", choices=["low", "medium", "high"], default=JUDGE_EFFORT["gpt_oss"],
+                   help="gpt-oss-120b judge (default high)")
     p.add_argument("--max-tokens", type=int, default=65536, help="Whole-exam output budget per judge, including reasoning")
     p.add_argument("--timeout", type=float, default=180)
     p.add_argument("--max-seconds", type=float, default=880, help="Per judge; the endpoint ends requests at ~900 s")
@@ -337,7 +341,8 @@ def main() -> int:
     solution_path = (args.solutions or solution_for_exam(args.exam_dir, args.answer_model)).resolve()
     print(f"Answers: {answer_path}\nTranscription: {solution_path}", flush=True)
     settings = dict(judges=tuple(args.judges), glm_reasoning_effort=args.glm_reasoning_effort,
-                    deepseek_reasoning_effort=args.deepseek_reasoning_effort, split=not args.whole_exam,
+                    deepseek_reasoning_effort=args.deepseek_reasoning_effort,
+                    gpt_oss_reasoning_effort=args.gpt_oss_reasoning_effort, split=not args.whole_exam,
                     max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds,
                     workers=args.workers)
     if args.dry_run:

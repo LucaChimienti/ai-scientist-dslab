@@ -44,13 +44,13 @@ overwrites a published reference with different content without archiving it.
 harness knows them. Multiple-choice answers are the selected option labels in lowercase as
 printed (`b`, `iii`), comma-separated when several are selected (`a,c`); a multi-select
 item scores only with the complete official set. `eval.grade_exam(answers, reference, out)`
-then grades it with both judges, whatever the harness. A harness that is not told the IDs
+then grades it with all three judges, whatever the harness. A harness that is not told the IDs
 invents its own (`1.1a` for `1a`); the judges match those by content, but the local exact MC
 check cannot. The per-problem harness therefore lists the dataset IDs in every request.
 
 **Frozen inputs.** References, rubrics and page renders are built once and shared, not
 rebuilt per person. `export_benchmark.py` zips them (`data/benchmark_export.zip`: the
-benchmark list plus, per exam, the reference, both judges' rubrics, their provenance and
+benchmark list plus, per exam, the reference, each judge's rubric, their provenance and
 the rendered pages; no attempt folders) after checking every rubric is current and not
 flagged. Unzip at the repository root. The archive holds official solutions: share it
 privately only.
@@ -354,9 +354,11 @@ is kept for the v0 results only; text benchmarks on v1 use `--input text` here.
 pages, described next. Batches of the two modes have different fingerprints.
 Each whole-exam request sends only that exam's PNGs in numeric order, all pages together,
 with the existing baseline prompt. Solutions and rubrics are never included.
-Each exam is graded immediately after answering by two judges, DeepSeek V4.1
-Flash 1017 at `max` effort and GLM 5.3 at `low` effort (`JUDGE_EFFORT` in
-`eval_helpers/evaluate_exam.py`), each with the rubric it derived itself. Each judge
+Each exam is graded immediately after answering by three judges, DeepSeek V4.1
+Flash 1017 at `max` effort, GLM 5.3 at `low` effort and gpt-oss-120b at `high` effort,
+temperature 0 (`JUDGE_EFFORT` in `eval_helpers/evaluate_exam.py`; gpt-oss added 2026-11-15),
+each with the rubric it derived itself. Every judge grades every model, its own family
+included: same-family grading is measured, not avoided. Each judge
 makes one request per problem (grouped by `problem_id`, else by the leading number of the
 question ID) that grades every item of that problem, multiple choice included; the
 results are merged into one validated exam grade. Each request carries only that
@@ -365,7 +367,7 @@ answers with matching IDs (ignoring case and punctuation); if a graded item has 
 matching ID, the complete candidate document is sent so the judge can match by content.
 `--judge-whole-exam` sends one request per exam instead: GLM 5.3 at high or max exceeds
 the endpoint's ~900 s limit on a whole exam; DeepSeek at max took 490 s on
-PhysikI/f93frali. Both judges run in parallel, each with up to `--judge-workers` (default
+PhysikI/f93frali. The judges run in parallel, each with up to `--judge-workers` (default
 4) problem requests at a time. A request rejected for rate limits or a server error is
 retried after 30, 60, 120 and 240 s; grades that fail validation (for example a stray
 field) are sent back with the error for a corrected answer, at most twice. Every attempt
@@ -411,7 +413,7 @@ Original PNGs remain in `data/items/`; prepared official solutions remain in
 `data/prepared_solutions/`. Historical experiments in the old layout are preserved.
 
 For each exam and judge, `percentage = 100 * awarded_points / max_points`; the
-exam percentage is the mean over the two judges. The combined evaluation reports
+exam percentage is the mean over the three judges. The combined evaluation reports
 agreement (percentage difference, exact-agreement rate, mean absolute item
 difference, items differing by at least half their points) and sets
 `judge_disagreement_flag` when the judges' percentages differ by more than 10

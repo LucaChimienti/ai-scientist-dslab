@@ -81,6 +81,7 @@ def preflight(root: Path, ids: list[str], answering: str = "per_problem", input_
 from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
 
 JUDGE_DEFAULTS = {"glm_reasoning_effort": JUDGE_EFFORT["glm"], "deepseek_reasoning_effort": JUDGE_EFFORT["deepseek"],
+                  "gpt_oss_reasoning_effort": JUDGE_EFFORT["gpt_oss"],
                   "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": True, "workers": 4}
 NOT_FINGERPRINTED = {"workers"}  # parallelism does not change grades; resume may use another value
 
@@ -151,14 +152,15 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
         raise ValueError("Whole-exam answering reads page images only")
     require_known(model) if input_mode == "text" else require_multimodal(model)
     judge = {**JUDGE_DEFAULTS, **(grading_settings or {})}
-    if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"}:
+    if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"} \
+            or judge["gpt_oss_reasoning_effort"] not in {"low", "medium", "high"}:
         raise ValueError("Invalid judge settings")
     if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds", "workers")):
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
     snapshots = preflight(root, ids, answering, input_mode)
     whole = answering == "whole_exam"
-    fingerprint = {"mode": "scored_multimodal_batch_v5_two_judges", "answering": answering, "model": model,
+    fingerprint = {"mode": "scored_multimodal_batch_v6_three_judges", "answering": answering, "model": model,
                    **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
                    "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
                    **({} if whole else {"fallback_settings": (lambda s: s and s.record(model))(
@@ -356,10 +358,12 @@ def main() -> int:
                         help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
     parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
                         help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
+    parser.add_argument("--judge-gpt-oss-reasoning-effort", choices=["low", "medium", "high"],
+                        default=JUDGE_EFFORT["gpt_oss"], help="gpt-oss-120b judge (default high)")
     parser.add_argument("--judge-whole-exam", action="store_true",
                         help="One judge request per exam instead of one per problem")
     parser.add_argument("--judge-workers", type=int, default=4,
-                        help="Parallel problem requests per judge; both judges run in parallel (default 4, i.e. up to 8 requests)")
+                        help="Parallel problem requests per judge; the three judges run in parallel (default 4, i.e. up to 12 requests)")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
     parser.add_argument("--judge-max-seconds", type=float, default=880)
@@ -378,6 +382,7 @@ def main() -> int:
                        exam_workers=args.exam_workers,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
+                                         "gpt_oss_reasoning_effort": args.judge_gpt_oss_reasoning_effort,
                                          "split": not args.judge_whole_exam, "workers": args.judge_workers,
                                          "max_tokens": args.judge_max_tokens, "timeout": args.judge_timeout,
                                          "max_seconds": args.judge_max_seconds})

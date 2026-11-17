@@ -12,11 +12,13 @@ from swissai import client
 DEFAULT_MODEL = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
 DEEPSEEK = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 GLM53 = "CSCS-Inference/zai-org/GLM-5.3"
+GPT_OSS = "RCP-AIaaS/openai/gpt-oss-120b"
 # Transcription as in harness v2 (d05cb56): GLM 5.3 Flash, effort high (= "default"), temperature 0.
 # DeepSeek (any effort) did not fit the ~900 s endpoint limit for whole-exam transcription.
 TRANSCRIPTION_MODEL = DEFAULT_MODEL
 # Rubric derivation and judging: each model derives its own rubric and grades with it.
-RUBRIC_MODELS = (DEEPSEEK, GLM53)
+# gpt-oss-120b added as third judge 2026-11-15 (Luca), for dataset v2 and the judge-bias study.
+RUBRIC_MODELS = (DEEPSEEK, GLM53, GPT_OSS)
 MULTIMODAL_MODELS = {
     DEFAULT_MODEL: "glm_effort",
     # Probed 2026-11-06: reads images; thinking on at effort 50 by default (vLLM recipe);
@@ -39,7 +41,7 @@ TEXT_ONLY_MODELS = {
     GLM53: "glm_effort",
     "CSCS-Inference/zai-org/GLM-5.2": "toggle",
     "CSCS-Inference/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16": "toggle",
-    "RCP-AIaaS/openai/gpt-oss-120b": "openai_effort",  # accepts images but ignores them
+    GPT_OSS: "openai_effort",  # accepts images but ignores them
 }
 MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
 # vLLM encoder levels for DeepSeek V4.1 (the DeepSeek API maps names differently); sent as integers.

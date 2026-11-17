@@ -250,6 +250,24 @@ Format: date — decision / question — status.
   - 2026-11-15 (Luca): *models for v2*: Qwen 3.8 27B, GLM 5.3 Flash, DeepSeek V4.1 Flash, Apertus 1.5 70B,
     Gemma 4 31B, Nemotron 3 Super 120B, Mistral Small 3.2 24B (7). gpt-oss-120b and Kimi K2.7 are no longer
     tested. *Third judge*: gpt-oss-120b, beside GLM 5.3 and DeepSeek V4.1 Flash.
+  - 2026-11-17 (Luca): *gpt-oss-120b wired as third judge* (`RUBRIC_MODELS` = `JUDGES` = DeepSeek, GLM 5.3,
+    gpt-oss; reasoning high, temperature 0, fallback low for rubric derivation; CLI `--gpt-oss-reasoning-effort`
+    / `--judge-gpt-oss-reasoning-effort`). It derives its own partial credit like the other two, so the
+    2026-10-27 "given parts only" restriction is not needed (since pipeline v1 the dataset's generated splits
+    are not used by any judge). **No same-family exclusion**: every judge grades every model, own family
+    included ("we value same judge/solver family as well"); self-preference is reported, not avoided. The
+    exam score is the mean of three judges; batch fingerprint `scored_multimodal_batch_v6_three_judges`
+    (old two-judge batches cannot be resumed with the new code). Probe: AllgemeineMechanik/5j8wyyn8, rubric
+    valid without corrections.
+  - 2026-11-17: *v2 rubrics derived* (`derive_rubrics.py --benchmark-file data/prepared_solutions/benchmark_v2.txt`,
+    log `data/prepared_solutions/derive_v2*.log`): 120/120 valid. DeepSeek and GLM 5.3: 26 reused from v1 (same
+    reference, settings and prompt), 12 derived, 2 with nothing to derive. gpt-oss-120b: 36 derived (6 after the
+    time-limit fallback to low), 3 with nothing to derive, 1 from the probe. gpt-oss failed twice on large exams
+    and needed two code changes: (1) `rubrics.merge` now drops extra items for real non-target parts instead of
+    rejecting the rubric (gpt-oss kept adding a one-point all-or-nothing part, Kern/Teilchen `txo1vhcm` 27d; those
+    parts keep their official grading); (2) `--corrections N` (default 2): `txo1vhcm` (22 targets) passed only with
+    5 correction rounds after 12 failed attempts, each with one different part wrong (point grid, step sum).
+    Physik II `zp1sx9lq` passed on a plain retry. `run_benchmark.py --dry-run` on the v2 list passes preflight.
   - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
     Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
 

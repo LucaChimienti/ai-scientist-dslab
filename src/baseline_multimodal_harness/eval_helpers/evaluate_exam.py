@@ -15,11 +15,11 @@ from pathlib import Path
 import re
 
 from baseline_multimodal_harness.mc_policy import is_multi_select
-from baseline_multimodal_harness.models import DEEPSEEK, GLM53, MODEL_KINDS, Settings
+from baseline_multimodal_harness.models import MODEL_KINDS, RUBRIC_MODELS, Settings
 from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 from baseline_multimodal_harness.text_llm import stream_json
 
-JUDGES = (DEEPSEEK, GLM53)
+JUDGES = RUBRIC_MODELS  # DeepSeek V4.1 Flash, GLM 5.3, gpt-oss-120b
 PROMPT_TEMPLATE = (Path(__file__).with_name("prompt.template.txt")).read_text(encoding="utf-8").strip()
 GRADE_FIELDS = ("rubric_item", "rubric_name", "max_points", "awarded_points", "explanation")
 RESULT_FIELDS = ("grades", "human_review_recommended", "human_review_reason")
@@ -43,17 +43,21 @@ MULTI_SELECT_NOTE = ("Several options are correct, written as comma-separated la
 
 # Standard judges (decided 2026-11-07): GLM 5.3 at low (high/max exceed the ~900 s endpoint limit on a
 # whole exam), DeepSeek at max (490 s on f93frali; grades within 0.5 points of effort 50 per item).
-JUDGE_EFFORT = {"glm": "low", "deepseek": "max"}
+# gpt-oss-120b (third judge, 2026-11-15): high, temperature 0 as in its dataset structuring runs.
+JUDGE_EFFORT = {"glm": "low", "deepseek": "max", "gpt_oss": "high"}
 
 
 def judge_settings(model: str, *, glm_reasoning_effort: str = JUDGE_EFFORT["glm"],
                    deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
+                   gpt_oss_reasoning_effort: str = JUDGE_EFFORT["gpt_oss"],
                    max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880) -> Settings:
-    """GLM 5.3: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped)."""
+    """GLM 5.3 and gpt-oss-120b: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped)."""
     if model not in JUDGES:
         raise ValueError(f"Not a reviewed judge: {model}")
     if MODEL_KINDS[model] == "deepseek_effort":
         sampling = dict(reasoning_effort=deepseek_reasoning_effort, temperature=1.0, top_p=0.95)
+    elif MODEL_KINDS[model] == "openai_effort":
+        sampling = dict(reasoning_effort=gpt_oss_reasoning_effort, temperature=0.0)
     else:
         sampling = dict(reasoning_effort=glm_reasoning_effort, temperature=0.0)
     return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds, **sampling)
