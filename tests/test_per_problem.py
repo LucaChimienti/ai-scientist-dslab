@@ -66,11 +66,11 @@ class PerProblemTests(unittest.TestCase):
         self.assertEqual(data["problems"][0]["parts"][0]["options"], {"a": "2 pi sqrt(l/g)", "b": "pi sqrt(l/g)"})
         self.assertEqual(data["problems"][0]["figure_pages"], [6])
         self.assertNotIn("SECRET-SOLUTION", json.dumps(data))  # question side only
-        self.assertEqual(data["map_version"], "m4")
-        # descriptions from each problem's transcript span and its figure pages (1b: page 6), not the cover's;
-        # duplicates once
+        self.assertEqual(data["map_version"], "m5")
+        # descriptions from each problem's own transcript span, not the cover's; page 6, which 1b names,
+        # lies in problem 2's span, so its figure stays with problem 2 (m5); duplicates once
         self.assertEqual([p["figure_descriptions"] for p in data["problems"]],
-                         [["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]", "[FIGURE: Spring with mass m.]"],
+                         [["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"],
                           ["[FIGURE: Spring with mass m.]"]])
         missing = problem_pages(EXAM, self.work / "absent", 6)  # no transcript: every page
         self.assertEqual(missing["problems"][0]["pages"], [1, 2, 3, 4, 5, 6])
@@ -156,7 +156,7 @@ class PerProblemTests(unittest.TestCase):
                      "Figures of this problem (described in words):\n[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"):
             self.assertIn(text, prompt)
         self.assertNotIn("Federkonstante", prompt)  # other problems' text stays out
-        self.assertIn("[FIGURE: Spring with mass m.]", prompt)  # on page 6, which 1b names as its figure page (m4)
+        self.assertNotIn("[FIGURE: Spring with mass m.]", prompt)  # problem 2's figure, although 1b names page 6 (m5)
         self.assertNotIn("{", prompt.split("Return one JSON")[0].replace("{problem", ""))  # placeholders filled
 
     def test_figure_description_already_in_the_text_is_not_repeated(self):
@@ -165,14 +165,17 @@ class PerProblemTests(unittest.TestCase):
         exam["problems"][0]["parts"][1]["figure_pages"] = []
         self.assertEqual(problem_pages(exam, self.work, 6)["problems"][0]["figure_descriptions"], [])
 
-    def test_figure_pages_add_descriptions_outside_the_heading_span(self):
+    def test_figure_pages_add_only_lines_outside_other_problems_spans(self):
         exam = json.loads(json.dumps(EXAM))
-        exam["problems"][0]["parts"][1]["figure_pages"] = []
-        self.assertEqual(problem_pages(exam, self.work, 6)["problems"][0]["figure_descriptions"],
-                         ["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"])  # m3 behaviour
-        exam["problems"][1]["figure_pages"] = [2]  # problem 2 names a figure printed before its heading
+        exam["problems"][0]["figure_pages"] = [2]  # both problems name pages 2 and 6 (m4 gave each both figures)
+        exam["problems"][1]["figure_pages"] = [2, 6]
+        problems = problem_pages(exam, self.work, 6)["problems"]
+        self.assertEqual(problems[0]["figure_descriptions"],
+                         ["[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"])
+        self.assertEqual(problems[1]["figure_descriptions"], ["[FIGURE: Spring with mass m.]"])
+        exam["problems"][1]["figure_pages"] = [1]  # a line before the first heading belongs to no problem
         self.assertEqual(problem_pages(exam, self.work, 6)["problems"][1]["figure_descriptions"],
-                         ["[FIGURE: Spring with mass m.]", "[FIGURE: Pendulum of length $l$ at angle [phi] to the vertical]"])
+                         ["[FIGURE: Spring with mass m.]", "[FIGURE: ETH logo]"])
 
     def test_text_mode_rejects_a_page_map_without_figure_descriptions(self):
         self.write_map()

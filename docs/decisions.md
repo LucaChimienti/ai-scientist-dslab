@@ -268,6 +268,23 @@ Format: date — decision / question — status.
     parts keep their official grading); (2) `--corrections N` (default 2): `txo1vhcm` (22 targets) passed only with
     5 correction rounds after 12 failed attempts, each with one different part wrong (point grid, step sum).
     Physik II `zp1sx9lq` passed on a plain retry. `run_benchmark.py --dry-run` on the v2 list passes preflight.
+  - 2026-11-18 (Luca): *first v2 evaluation is text-only*. Nemotron 3 Super is gone from the endpoint (not in the
+    catalogue; both old IDs answer 503 "No provider found"; no rename found), so the text run has 7 models: GLM 5.3
+    Flash, DeepSeek V4.1 Flash, Qwen 3.8 27B, Apertus 1.5 70B, **Apertus 1.5 70B thinking**
+    (`CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking`, added), Gemma 4 31B, Mistral Small 3.2 24B.
+    Apertus thinking runs like the others (same prompt; JSON response format off, as for every Apertus thinking
+    run). Probe: on toy questions it writes a reasoning block, but on real exam problems it answered directly in
+    JSON with no reasoning block (also with an explicit think-first line, a system message, or `enable_thinking`;
+    a forced reasoning prefix ran to 16k tokens without an answer). Decision: run it as is; if it scores like
+    plain Apertus, report that thinking did not engage.
+  - 2026-11-18 (Luca: fix): *page map m5 (adapter d6): figure descriptions only from the problem's own section*.
+    m4 took every `[FIGURE: ...]` line on a problem's recorded figure pages; in v2 all 138 lines it added lay in
+    another problem's section and described that problem's figure (e.g. Physik III O1 got O2's Littrow-grating
+    diagram; 8 of 8 sampled were wrong; 65 descriptions sat on several problems). m5 keeps the section rule (m3)
+    and adds figure-page lines only when they lie in no problem's section. v2 republished: 118 descriptions in 63
+    problems, none shared; answers.json and rubrics unchanged (log `data/prepared_solutions/prepare_v2_m5.log`).
+    The m4 counts above (256 descriptions, 663/840 parts) are withdrawn; text mode gets fewer, but correct,
+    figure descriptions, and figures without one stay a known transcription gap.
   - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
     Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
 

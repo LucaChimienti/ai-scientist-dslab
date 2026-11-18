@@ -330,16 +330,15 @@ format, checks and judges serve two inputs, so scores differ only by what the mo
 | `pages` (default) | cover page + the problem's pages as images | multimodal | `<model>/` |
 | `text` | the problem as transcribed in the dataset (title, context, figure descriptions, questions, options); no images | any, text-only included | `<model>__text/` |
 
-The transcription comes from the page map (map version m4), which carries only what a
+The transcription comes from the page map (map version m5), which carries only what a
 student sees. Since m3 (adapter d4) it also carries `figure_descriptions`: the
 `[FIGURE: ...]` lines the vision model wrote into `exam.md` between the problem's heading and
 the next one, where the structured items dropped them (in dataset v1, 161 of 470 problems with
-figure pages had lost a description that existed in the transcript). Since m4 (adapter d5) it also
-takes the `[FIGURE: ...]` lines on the problem's recorded figure pages (a figure printed before the
-heading or on a shared page; dataset v2: 256 descriptions in 132 of 303 problems instead of 118 in 63).
-Figures the vision model never described stay undescribed (in v2, 177 of the 840 parts flagged as
-having a figure get no description); this is a known transcription gap, and the page modes show the
-figures. Text mode prints them
+figure pages had lost a description that existed in the transcript). m4 also took every line on the
+problem's recorded figure pages, which attached other problems' figures (v2: all 138 added lines); m5
+(adapter d6) takes figure-page lines only outside every other problem's section (dataset v2: 118
+descriptions in 63 of 303 problems). Figures the vision model never described stay undescribed; this
+is a known transcription gap, and the page modes show the figures. Text mode prints them
 after the context and refuses a page map without them (rerun `prepare_from_dataset.py`). Text-only models in the registry: GLM 5.3, GLM 5.2, Nemotron 3 Super and
 gpt-oss-120b (`--reasoning-effort low|medium|high`). Example:
 

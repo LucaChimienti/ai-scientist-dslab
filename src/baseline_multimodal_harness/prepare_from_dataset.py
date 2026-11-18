@@ -25,10 +25,12 @@ the problem's heading through the page where the next problem starts, and the fi
 dataset records) with the part IDs, types and points, and the problem as transcribed (title,
 context, each part's question and options, figure pages) for the text input. It also carries the
 problem's figure descriptions: the "[FIGURE: ...]" lines the vision model wrote into the exam
-transcript between this problem's heading and the next one (map m3) and, since m4, on the figure pages
-the dataset records for the problem (a figure printed before the heading or on a shared figure page),
-where the structured items dropped them. Figures the vision model did not describe stay undescribed
-(known transcription gap; the page modes show them). It holds no solution content: only the dataset
+transcript between this problem's heading and the next one (map m3), where the structured items
+dropped them, plus lines on the problem's recorded figure pages that lie in no problem's section
+(before the first heading). m4 took every line of those figure pages; in dataset v2 all 138 lines it
+added sat in another problem's section and described that problem's figure, so m5 skips them.
+Figures the vision model did not describe stay undescribed (known transcription gap; the page modes
+show them). It holds no solution content: only the dataset
 fields and exam-transcript lines a student sees. Headings are located as the dataset build located
 them: the cached table of contents (toc_exam.json) searched in the page-marked exam transcript
 (exam.md) of data/dataset/work/<course>/<stem>/. A problem whose heading is not found is shown every
@@ -51,9 +53,9 @@ from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.mc_policy import mc_labels
 
-ADAPTER_VERSION = "d5"  # d2: adds the problem page map; d3: the map carries the problem text; d4: figure descriptions
-# d5: also from the problem's figure pages
-PAGE_MAP_VERSION = "m4"
+ADAPTER_VERSION = "d6"  # d2: adds the problem page map; d3: the map carries the problem text; d4: figure descriptions
+# d5: also from the problem's figure pages; d6: not from another problem's section (m4 attached wrong figures)
+PAGE_MAP_VERSION = "m5"
 DEFAULT_DATASET = ROOT / "data/dataset/v1"
 DEFAULT_WORK = ROOT / "data/dataset/work"
 PAGE_MARK = re.compile(r"<!-- page (\d+) -->")
@@ -153,8 +155,22 @@ def problem_pages(exam: dict, work: Path, page_count: int) -> dict:
         offsets = heading_offsets(md, json.loads((work / "toc_exam.json").read_text(encoding="utf-8"))["problems"])
     page_at = lambda offset: max([page for start, page in marks if start <= offset], default=1)
     ends = [start for start, _ in marks[1:]] + [len(md)]
-    page_text = {page: md[start:end] for (start, page), end in zip(marks, ends)}
+    page_bounds = {page: (start, end) for (start, page), end in zip(marks, ends)}
     starts = sorted(offsets.values())
+    spans = {pid: (o, min([s for s in starts if s > o], default=len(md))) for pid, o in offsets.items()}
+    claimed = {p["problem_id"]: {*p.get("figure_pages", []), *(q for part in p["parts"] for q in part.get("figure_pages", []))}
+               for p in exam["problems"]}
+
+    def page_lines(page: int, pid: str) -> str:
+        """A figure page's lines outside every other problem's heading span (m5)."""
+        start, end = page_bounds.get(page, (0, 0))
+        kept, at = [], start
+        for line in md[start:end].splitlines(keepends=True):
+            if next((q for q, (a, b) in spans.items() if a <= at < b), None) in (None, pid):
+                kept.append(line)
+            at += len(line)
+        return "".join(kept)
+
     problems = []
     for problem in exam["problems"]:
         offset = offsets.get(problem["problem_id"])
@@ -164,14 +180,14 @@ def problem_pages(exam: dict, work: Path, page_count: int) -> dict:
             later = [s for s in starts if s > offset]
             pages = set(range(page_at(offset), (page_at(later[0]) if later else page_count) + 1)) | {1}
             source, span = "heading", md[offset:later[0] if later else len(md)]
-        figures = {*problem.get("figure_pages", []), *(p for part in problem["parts"] for p in part.get("figure_pages", []))}
+        figures = claimed[problem["problem_id"]]
         pages |= {p for p in figures if 1 <= p <= page_count}
         problems.append({"problem_id": problem["problem_id"], "title": problem.get("title") or "",
                          "pages": sorted(pages), "pages_source": source,
                          "figure_pages": sorted(p for p in figures if 1 <= p <= page_count),
                          "context": problem.get("context") or "",
                          "figure_descriptions": figure_descriptions(
-                             "\n".join([span] + [page_text.get(p, "") for p in sorted(figures)]), problem),
+                             "\n".join([span] + [page_lines(p, problem["problem_id"]) for p in sorted(figures)]), problem),
                          "parts": [{"question_id": part["part_id"], "type": part["type"], "max_points": number(part["points"]),
                                     "question": part["question"],
                                     "options": {k.lower(): v for k, v in (part.get("options") or {}).items()}}
