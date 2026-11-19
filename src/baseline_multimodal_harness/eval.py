@@ -276,8 +276,10 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tup
         return {}
     with ThreadPoolExecutor(len(judges)) as pool:
         reports = dict(zip(judges, pool.map(grade_judge, judges)))
+    # Reports store their maximum as a float: 18 parts of 1/6 point sum to 14.99999999999999988 as
+    # Decimals but 15.0 as a float (Festkörper gdcrhffv, v2 text runs 2026-11-19), so compare floats.
     for model, report in reports.items():
-        if number(report["total_max_points"]) != maximum:
+        if number(report["total_max_points"]) != number(float(maximum)):
             raise ValueError(f"{model}: graded maximum differs from official maximum")
     percentage = sum(r["percentage"] for r in reports.values()) / len(reports)
     combined = {"scope": "full_exam", "aggregation": "mean_of_judge_percentages", "percentage": percentage,
