@@ -1,4 +1,4 @@
-"""Two judges, each with its own rubric; per-problem (default) or whole-exam requests; local MC check is a diagnostic only."""
+"""Three judges, each with its own rubric; per-problem (default) or whole-exam requests; local MC check is a diagnostic only."""
 import contextlib
 import io
 import json
@@ -12,7 +12,7 @@ from baseline_multimodal_harness import eval as evaluation
 from baseline_multimodal_harness.derive_rubrics import derive
 from baseline_multimodal_harness.eval_helpers.check_mc import compare
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, build_request, judge_settings, manifest_items, problem_groups
-from baseline_multimodal_harness.models import DEEPSEEK, GLM53, Settings
+from baseline_multimodal_harness.models import DEEPSEEK, GLM53, GPT_OSS, Settings
 from baseline_multimodal_harness.rubrics import rubric_path
 
 TRANSCRIPTION = {'exam_grading_rules': 'Folgefehler werden nicht bestraft.', 'answers': [
@@ -59,16 +59,19 @@ class WholeExamGradingTests(unittest.TestCase):
         self.assertEqual(build_request('PhysikI/abc123', rubric.read_bytes(), self.answer.read_bytes(),
                                        DEEPSEEK, judge_settings(DEEPSEEK))['extra_body'],
                          {'chat_template_kwargs': {'reasoning_effort': 100}})
+        gpt_oss = build_request('PhysikI/abc123', rubric_path(self.solution, GPT_OSS).read_bytes(), self.answer.read_bytes(),
+                                GPT_OSS, judge_settings(GPT_OSS))
+        self.assertEqual((gpt_oss['reasoning_effort'], gpt_oss['temperature']), ('high', 0.0))  # third judge: high
 
     def test_mean_of_judges_agreement_and_disagreement_flag(self):
-        results = {DEEPSEEK: judged(1), GLM53: judged(0)}
+        results = {DEEPSEEK: judged(1), GLM53: judged(0), GPT_OSS: judged(1)}
         def fake(request, out, references, timeout, max_seconds):
             return json.loads(json.dumps(results[request['model']]))
         with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)  # one request per exam
-            self.assertEqual(api.call_count, 2)
-            self.assertEqual(report['percentage'], 75.0)
-            self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0})
+            self.assertEqual(api.call_count, 3)
+            self.assertAlmostEqual(report['percentage'], 250 / 3)
+            self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0, GPT_OSS: 100.0})
             self.assertEqual(report['agreement']['exam_percentage_difference'], 50.0)
             self.assertEqual(report['agreement']['large_disagreement_item_ids'], ['2'])
             self.assertEqual(report['agreement']['exact_agreement_rate'], 0.5)
@@ -83,10 +86,10 @@ class WholeExamGradingTests(unittest.TestCase):
             self.assertEqual((exact['awarded_points'], exact['max_points'], exact['items']), (0, 1, 1))
             self.assertEqual(exact['per_judge'][GLM53], {'mc_awarded_points': 1.0, 'agreeing_items': 0,
                                                          'agreement_rate': 0.0, 'disagreeing_item_ids': ['1a']})
-            self.assertEqual(report['percentage_mc_exact'], 25.0)  # (0 + mean(1, 0)) / 2
+            self.assertAlmostEqual(report['percentage_mc_exact'], 100 / 3)  # (0 + mean(1, 0, 1)) / 2
             again = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
-            self.assertEqual(api.call_count, 2)  # identical saved grades reused
-            self.assertEqual(again['percentage'], 75.0)
+            self.assertEqual(api.call_count, 3)  # identical saved grades reused
+            self.assertAlmostEqual(again['percentage'], 250 / 3)
 
     def test_per_problem_requests_are_merged_into_one_exam_grade(self):
         def fake(request, out, references, timeout, max_seconds):
@@ -98,19 +101,19 @@ class WholeExamGradingTests(unittest.TestCase):
             return {'grades': graded, 'human_review_recommended': bool(reason), 'human_review_reason': reason}
         with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out)  # default: one request per problem
-            self.assertEqual(api.call_count, 4)  # 2 problems x 2 judges
+            self.assertEqual(api.call_count, 6)  # 2 problems x 3 judges
             self.assertEqual(report['percentage'], 100.0)
             glm = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/evaluation.json').read_text())
             self.assertEqual([g['rubric_item'] for g in glm['grades']], ['1a', '2'])
             self.assertEqual(glm['human_review_reason'], '[Problem 2] check 2')
             self.assertTrue(report['provisional'])
             evaluation.grade_exam(self.answer, self.solution, self.out)
-            self.assertEqual(api.call_count, 4)  # saved per-problem grades reused
+            self.assertEqual(api.call_count, 6)  # saved per-problem grades reused
 
     def test_rate_limits_are_retried_and_invalid_grades_corrected(self):
         class RateLimitError(Exception):
             pass
-        calls = {DEEPSEEK: [], GLM53: []}
+        calls = {DEEPSEEK: [], GLM53: [], GPT_OSS: []}
         def fake(request, out, references, timeout, max_seconds):
             sent = calls[request['model']]
             sent.append(request['messages'])
@@ -134,6 +137,22 @@ class WholeExamGradingTests(unittest.TestCase):
         self.assertIn('Grade 1: wrong fields', calls[GLM53][1][-1]['content'])
         saved = json.loads((self.out / 'CSCS-Inference__zai-org__GLM-5.3/request.json').read_text())
         self.assertEqual(saved['messages'], calls[GLM53][0])  # cache key stays the uncorrected request
+
+    def test_judge_time_limit_is_retried_once(self):
+        calls = []
+        def fake(request, out, references, timeout, max_seconds):
+            calls.append(request['model'])
+            if request['model'] == DEEPSEEK and calls.count(DEEPSEEK) == 1:
+                raise TimeoutError('Time budget exceeded')
+            return judged(1)
+        with patch.object(evaluation, 'evaluate', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
+        self.assertEqual((calls.count(DEEPSEEK), report['percentage']), (2, 100.0))
+        def always(request, out, references, timeout, max_seconds):
+            raise TimeoutError('Time budget exceeded')
+        with patch.object(evaluation, 'evaluate', side_effect=always), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(TimeoutError):
+                evaluation.grade_exam(self.answer, self.solution, self.root / 'other', split=False)
 
     def test_per_problem_request_is_trimmed_to_problem_and_dependencies(self):
         rubric = {'exam_grading_rules': '', 'answers': [
@@ -181,14 +200,14 @@ class WholeExamGradingTests(unittest.TestCase):
     def test_strict_score_and_batch_answering_metrics(self):
         from decimal import Decimal
         from baseline_multimodal_harness.run_benchmark import strict_percentage, update_score
-        results = {DEEPSEEK: judged(1), GLM53: judged(0)}
+        results = {DEEPSEEK: judged(1), GLM53: judged(0), GPT_OSS: judged(1)}
         def fake(request, out, references, timeout, max_seconds):
             return json.loads(json.dumps(results[request['model']]))
         with patch.object(evaluation, 'evaluate', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)
-        # Item 2 answered at fallback effort: judges gave 1 and 0, so the strict score drops by 0.5 / 2 points.
-        self.assertEqual(strict_percentage(report, ['2'], Decimal(2)), 50.0)
-        self.assertEqual(strict_percentage(report, [], Decimal(2)), 75.0)
+        # Item 2 answered at fallback effort: judges gave 1, 0 and 1, so the strict score drops by (2/3) / 2 points.
+        self.assertAlmostEqual(strict_percentage(report, ['2'], Decimal(2)), 50.0)
+        self.assertAlmostEqual(strict_percentage(report, [], Decimal(2)), 250 / 3)
         record = lambda status, fallback, seconds: {'status': status, 'fallback': fallback, 'answer_seconds': seconds,
                                                     'total_seconds': seconds or 900}
         summary = {'exams': [

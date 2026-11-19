@@ -4,16 +4,19 @@ Use --benchmark-file data/prepared_solutions/benchmark_exams.txt --model MODEL_I
 --dry-run is entirely local; --list-models makes only a catalogue request.
 Answers one problem per request (per_problem.py; default) or the whole exam in one request
 (--whole-exam-answers, the original baseline). --input chooses what a per-problem request shows:
-pages (page images, default), text (the dataset transcription; text-only models allowed) or
-text+figures (transcription plus the problem's figure pages).
+pages (page images, default) or text (the dataset transcription with figure descriptions; text-only
+models allowed). text+figures was dropped on 2026-11-14.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 from pathlib import Path
 from decimal import Decimal
 import sys
+import threading
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -78,6 +81,7 @@ def preflight(root: Path, ids: list[str], answering: str = "per_problem", input_
 from baseline_multimodal_harness.recovery import RECOVERY_POLICY, run_with_recovery
 
 JUDGE_DEFAULTS = {"glm_reasoning_effort": JUDGE_EFFORT["glm"], "deepseek_reasoning_effort": JUDGE_EFFORT["deepseek"],
+                  "gpt_oss_reasoning_effort": JUDGE_EFFORT["gpt_oss"],
                   "max_tokens": 65536, "timeout": 180, "max_seconds": 880, "split": True, "workers": 4}
 NOT_FINGERPRINTED = {"workers"}  # parallelism does not change grades; resume may use another value
 
@@ -141,21 +145,22 @@ def strict_percentage(report: dict, fallback_ids: list[str], maximum: Decimal) -
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
               dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None,
               answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages",
-              effort_fallback: bool = True) -> dict:
+              effort_fallback: bool = True, exam_workers: int = 1) -> dict:
     if answering not in ANSWERING or answer_workers < 1 or input_mode not in per_problem.INPUT_MODES:
         raise ValueError("Invalid answering mode, input mode or worker count")
     if answering == "whole_exam" and input_mode != "pages":
         raise ValueError("Whole-exam answering reads page images only")
     require_known(model) if input_mode == "text" else require_multimodal(model)
     judge = {**JUDGE_DEFAULTS, **(grading_settings or {})}
-    if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"}:
+    if set(judge) != set(JUDGE_DEFAULTS) or judge["glm_reasoning_effort"] not in {"low", "high", "max"} \
+            or judge["gpt_oss_reasoning_effort"] not in {"low", "medium", "high"}:
         raise ValueError("Invalid judge settings")
     if any(not number(judge[k]) > 0 for k in ("max_tokens", "timeout", "max_seconds", "workers")):
         raise ValueError("Judge token/time budgets must be positive")
     ids = common.read_manifest(manifest)
     snapshots = preflight(root, ids, answering, input_mode)
     whole = answering == "whole_exam"
-    fingerprint = {"mode": "scored_multimodal_batch_v5_two_judges", "answering": answering, "model": model,
+    fingerprint = {"mode": "scored_multimodal_batch_v6_three_judges", "answering": answering, "model": model,
                    **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
                    "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
                    **({"excluded_pages": per_problem.POLICY["excluded_pages"]} if whole else {}),  # in POLICY otherwise
@@ -201,7 +206,19 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     summary["status"] = "running"
     common.save_json(out / "summary.json", summary)
     print(f"Batch folder: {out}", flush=True)
-    for index, (snapshot, entry) in enumerate(zip(snapshots, summary["exams"]), 1):
+    # Exams run `exam_workers` at a time. Each works on its own copy of its summary entry and
+    # publishes it under a lock, so the summary is never written while another exam changes it.
+    lock = threading.Lock()
+
+    def publish(position: int, entry: dict) -> None:
+        with lock:
+            summary["exams"][position] = copy.deepcopy(entry)
+            update_score(summary)
+            common.save_json(out / "summary.json", summary)
+
+    def process(position: int) -> None:
+        index, snapshot = position + 1, snapshots[position]
+        entry = copy.deepcopy(summary["exams"][position])
         value = snapshot["exam_id"]
         folder = root / "data/items" / value
         print(f"Exam {value} — {index}/{len(ids)}", flush=True)
@@ -218,7 +235,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             elif not whole:
                 run_dir = Path(entry.get("answer_dir") or exam_runs(root, model, value, input_mode) / common.run_id())
                 entry.update(answer_dir=str(run_dir.resolve()), status="answering")
-                common.save_json(out / "summary.json", summary)
+                publish(position, entry)
                 references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
                 result = per_problem.answer_exam(folder, references, run_dir, model=model, settings=settings,
                                                  workers=answer_workers, mode=input_mode, effort_fallback=effort_fallback)
@@ -236,7 +253,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 def record_attempt(attempt):
                     entry['attempts'].append(str(attempt.resolve()))
                     entry['status'] = 'answering'
-                    common.save_json(out / 'summary.json', summary)
+                    publish(position, entry)
                 result = run_with_recovery(
                     lambda attempt, prompt: run_pngs(folder, per_problem.model_pages(value, exam_pages(folder)), attempt,
                                                      model=model, settings=settings, prompt=prompt),
@@ -256,7 +273,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 report = json.loads(evaluation_file.read_text(encoding="utf-8"))
             else:
                 entry["status"] = "grading"
-                common.save_json(out / "summary.json", summary)
+                publish(position, entry)
                 report = grade_exam(result, Path(snapshot["solution_path"]), grading_dir, **judge)
             awarded, maximum = number(report["total_awarded_points"]), number(report["total_max_points"])
             if report.get("scope") != "full_exam" or maximum != number(snapshot["max_points"]) or awarded > maximum:
@@ -280,15 +297,16 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
         except KeyboardInterrupt:
             entry["status"] = "interrupted"
             summary["status"] = "interrupted"
-            update_score(summary)
-            common.save_json(out / "summary.json", summary)
+            publish(position, entry)
             raise
         except Exception as exc:
             entry.update(status="failed", error_type=type(exc).__name__)
             print(f"  Failed: {type(exc).__name__}; continuing", flush=True)
         finally:
-            update_score(summary)
-            common.save_json(out / "summary.json", summary)
+            publish(position, entry)
+
+    with ThreadPoolExecutor(max(1, min(exam_workers, len(snapshots)))) as pool:
+        list(pool.map(process, range(len(snapshots))))
     summary["status"] = "completed" if all(e["status"] == "completed" for e in summary["exams"]) else "failed"
     update_score(summary)
     common.save_json(out / "summary.json", summary)
@@ -331,18 +349,22 @@ def main() -> int:
     parser.add_argument("--whole-exam-answers", action="store_true",
                         help="Answer each exam in one request with all pages (original baseline) instead of per problem")
     parser.add_argument("--answer-workers", type=int, default=4, help="Problems answered in parallel (default 4)")
+    parser.add_argument("--exam-workers", type=int, default=1,
+                        help="Exams processed at the same time (default 1); does not change scores")
     parser.add_argument("--no-effort-fallback", action="store_true",
                         help="Do not retry a problem at reasoning effort low after a time or token limit")
-    parser.add_argument("--input", choices=["pages", "text", "text+figures"], default="pages",
-                        help="What each problem request shows: page images, the transcribed text, or text plus figure pages")
+    parser.add_argument("--input", choices=["pages", "text"], default="pages",
+                        help="What each problem request shows: page images or the transcribed text")
     parser.add_argument("--judge-reasoning-effort", choices=["low", "high", "max"], default=JUDGE_EFFORT["glm"],
                         help="GLM 5.3 judge (default low; high/max exceed the ~900 s limit on a whole exam)")
     parser.add_argument("--judge-deepseek-reasoning-effort", type=effort_arg, default=JUDGE_EFFORT["deepseek"],
                         help="DeepSeek judge (default max): low/high/xhigh/max or an integer 1-100")
+    parser.add_argument("--judge-gpt-oss-reasoning-effort", choices=["low", "medium", "high"],
+                        default=JUDGE_EFFORT["gpt_oss"], help="gpt-oss-120b judge (default high)")
     parser.add_argument("--judge-whole-exam", action="store_true",
                         help="One judge request per exam instead of one per problem")
     parser.add_argument("--judge-workers", type=int, default=4,
-                        help="Parallel problem requests per judge; both judges run in parallel (default 4, i.e. up to 8 requests)")
+                        help="Parallel problem requests per judge; the three judges run in parallel (default 4, i.e. up to 12 requests)")
     parser.add_argument("--judge-max-tokens", type=int, default=65536)
     parser.add_argument("--judge-timeout", type=float, default=180)
     parser.add_argument("--judge-max-seconds", type=float, default=880)
@@ -356,10 +378,12 @@ def main() -> int:
     result = benchmark(args.benchmark_file.resolve(), model=args.model, settings=settings_from_args(args),
                        dry_run=args.dry_run, resume=args.resume.resolve() if args.resume else None,
                        answering="whole_exam" if args.whole_exam_answers else "per_problem",
-                       answer_workers=args.answer_workers, input_mode=args.input.replace("+", "_"),
+                       answer_workers=args.answer_workers, input_mode=args.input,
                        effort_fallback=not args.no_effort_fallback,
+                       exam_workers=args.exam_workers,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
+                                         "gpt_oss_reasoning_effort": args.judge_gpt_oss_reasoning_effort,
                                          "split": not args.judge_whole_exam, "workers": args.judge_workers,
                                          "max_tokens": args.judge_max_tokens, "timeout": args.judge_timeout,
                                          "max_seconds": args.judge_max_seconds})

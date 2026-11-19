@@ -1,0 +1,91 @@
+{
+  "version": "v2",
+  "description": "D-PHYS exam benchmark v2 (frozen 2026-11-14, to be confirmed with Joan): 40 exams, BSc 1st year 10, 2nd year 12, 3rd year 10, MSc 8. QM II FS26 (nuxv1knl) was replaced by Kern/Teilchen FS22 (txo1vhcm): its only PDF is the solved exam, so page-image modes would show the solution. The 26 BSc 1st-3rd year exams from v1 are reused unchanged (same work dir, prompt t1.2); 14 new 3rd-year and MSc exams are transcribed. Selection rules in docs/decisions.md (2026-11-14).",
+  "exams": [
+    "PhysikI/8glc0cgo",
+    "PhysikI/p4j0v4s7",
+    "PhysikI/29s6rtuc",
+    "PhysikI/lf45mmxi",
+    "PhysikI/60x4y4xe",
+    "PhysikII/u3rez76s",
+    "PhysikII/7fsh04tl",
+    "PhysikII/af8o4a86",
+    "PhysikII/zp1sx9lq",
+    "PhysikII/mryagt1e",
+    "PhysikIII/tsbtccko",
+    "PhysikIII/py7myur0",
+    "PhysikIII/dsfy5aoz",
+    "AllgemeineMechanik/si3vc30n",
+    "AllgemeineMechanik/5j8wyyn8",
+    "AllgemeineMechanik/0by927bn",
+    "MathematischeMethodenderPhysikI/z5hgpgqt",
+    "MathematischeMethodenderPhysikI/ui0tqriu",
+    "MathematischeMethodenderPhysikI/ig476ns9",
+    "Elektrodynamik/fh7ek1vp",
+    "Elektrodynamik/sf2wazek",
+    "Elektrodynamik/ytyoab3d",
+    "QuantenmechanikI/tqu76qau",
+    "QuantenmechanikI/77oz6fkn",
+    "QuantenmechanikI/23uzk6ju",
+    "QuantenmechanikI/bd9co5hq",
+    "EinfhrungindieFestkrperphysik/mqk25cuv",
+    "EinfhrunginKernundTeilchenphysik/sqk3p7y5",
+    "EinfhrunginKernundTeilchenphysik/z2z03z39",
+    "EinfhrungindieFestkrperphysik/gdcrhffv",
+    "EinfhrungindieFestkrperphysik/se6tqfi0",
+    "EinfhrunginKernundTeilchenphysik/txo1vhcm",
+    "GeneralRelativity/yxbyo1ll",
+    "GeneralRelativity/be0ij6p1",
+    "GeneralRelativity/jyw3hq00",
+    "GeneralRelativity/zftyffgy",
+    "QuantumOptics/nue3dtii",
+    "QuantumOptics/5ixsocls",
+    "QuantumFieldTheoryI/f0yechri",
+    "statisticalphysics/gx3lkpdg"
+  ],
+  "levels": {
+    "bsc1": [
+      "PhysikI",
+      "PhysikII"
+    ],
+    "bsc2": [
+      "PhysikIII",
+      "AllgemeineMechanik",
+      "MathematischeMethodenderPhysikI",
+      "Elektrodynamik"
+    ],
+    "bsc3": [
+      "QuantenmechanikI",
+      "EinfhrunginKernundTeilchenphysik",
+      "EinfhrungindieFestkrperphysik"
+    ],
+    "msc": [
+      "GeneralRelativity",
+      "QuantumOptics",
+      "QuantumFieldTheoryI",
+      "statisticalphysics"
+    ]
+  },
+  "exam_notes": {
+    "GeneralRelativity/yxbyo1ll": "points printed per problem only",
+    "GeneralRelativity/be0ij6p1": "points printed per problem only",
+    "EinfhrunginKernundTeilchenphysik/sqk3p7y5": "points printed per problem only",
+    "GeneralRelativity/jyw3hq00": "points per sub-problem in the exam, none in the solution",
+    "GeneralRelativity/zftyffgy": "points per sub-problem in the exam, none in the solution",
+    "EinfhrunginKernundTeilchenphysik/z2z03z39": "points per sub-problem, not per step",
+    "EinfhrunginKernundTeilchenphysik/lfnwh7pw": "dropped 2026-11-14: auto-multiple-choice sheet whose solution PDF does not line up with the exam (answer key not verifiable); replaced by Festkoerper mqk25cuv"
+  },
+  "spares": [
+    "EinfhrunginKernundTeilchenphysik/50gtop7x",
+    "EinfhrunginKernundTeilchenphysik/lfnwh7pw"
+  ],
+  "require_official_solution": true,
+  "prompt_version": "t1.2",
+  "dpi": 130,
+  "workers": 4,
+  "max_attempts": 3,
+  "exam_timeout_minutes": 150,
+  "work_dir": "data/dataset/work",
+  "release_dir": "data/dataset/v2",
+  "corrections": "data/dataset/corrections.jsonl"
+}

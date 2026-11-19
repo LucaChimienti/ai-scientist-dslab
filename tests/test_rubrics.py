@@ -66,10 +66,20 @@ class RubricTests(unittest.TestCase):
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 rubrics.validate_rubric(rubrics.merge(self.transcription, value), self.transcription)
-        extra = self.derived()
+        extra = self.derived()  # an extra item for a real non-target part is dropped; 2a keeps its official steps
+        extra['items'].insert(1, {'question_id': '2c', 'partial_credit': [], 'derivation_note': 'x'})
         extra['items'].append({'question_id': '2a', 'partial_credit': [], 'derivation_note': 'x'})
+        merged = rubrics.validate_rubric(rubrics.merge(self.transcription, extra), self.transcription)
+        self.assertEqual(merged['answers'][1], {**self.transcription['answers'][1], 'partial_credit_source': 'official'})
+        self.assertEqual(merged['answers'][3]['partial_credit_source'], 'official')
+        unknown = self.derived()
+        unknown['items'].append({'question_id': '9z', 'partial_credit': [], 'derivation_note': 'x'})
         with self.assertRaises(ValueError):
-            rubrics.merge(self.transcription, extra)
+            rubrics.merge(self.transcription, unknown)
+        missing = self.derived()
+        del missing['items'][1]  # a target left out still fails
+        with self.assertRaises(ValueError):
+            rubrics.merge(self.transcription, missing)
         tampered = rubrics.merge(self.transcription, self.derived())
         tampered['answers'][1]['answer'] = 'Edited'
         with self.assertRaises(ValueError):

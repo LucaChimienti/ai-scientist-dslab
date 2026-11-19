@@ -5,7 +5,7 @@ Usage:
   python -u src/baseline_multimodal_harness/derive_rubrics.py --exams PhysikI/wq2npp8i
   python -u src/baseline_multimodal_harness/derive_rubrics.py            # whole benchmark list
 
-Each model (default: DeepSeek V4.1 Flash 1017 and GLM 5.3) writes its own rubric to
+Each model (default: DeepSeek V4.1 Flash 1017, GLM 5.3 and gpt-oss-120b) writes its own rubric to
 data/prepared_solutions/<course>/<stem>/rubrics/<model>/answers.json. Matching rubrics are
 reused; exams without derivation targets are copied without an API call. A failed or invalid
 derivation is not published and is flagged in human_review.json beside that model's rubric.
@@ -66,7 +66,7 @@ def publish(folder: Path, rubric: dict, provenance: dict) -> None:
 
 
 def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, force: bool = False,
-           dry_run: bool = False, fallback_effort: str | None = None) -> dict:
+           dry_run: bool = False, fallback_effort: str | None = None, corrections: int = CORRECTIONS) -> dict:
     """Derive one model's rubric; on a time-limit failure retry once at fallback_effort (if given)."""
     transcription_path = common.prepared_path(root, exam)
     transcription = json.loads(transcription_path.read_text(encoding="utf-8"))
@@ -112,7 +112,7 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
                 feedback = []
                 continue
             invalid = isinstance(exc, (ValueError, ValidationError)) and not time_limited(exc)
-            if invalid and len(feedback) < 2 * CORRECTIONS:
+            if invalid and len(feedback) < 2 * corrections:
                 print(f"  {model}: invalid derivation ({type(exc).__name__}); asking for a correction", flush=True)
                 response = attempt / "response.txt"
                 feedback += [{"role": "assistant", "content": response.read_text(encoding="utf-8") if response.exists() else ""},
@@ -146,13 +146,17 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
 
 
 def rubric_settings(model: str, *, glm_effort: str = "high", glm_fallback: str = "low",
-                    deepseek_effort: str = "50", deepseek_fallback: str = "5", max_tokens: int = 65536,
+                    deepseek_effort: str = "50", deepseek_fallback: str = "5", gpt_oss_effort: str = "high",
+                    gpt_oss_fallback: str = "low", max_tokens: int = 65536,
                     timeout: float = 180, max_seconds: float = 880) -> tuple[Settings, str | None]:
     """Step-2 settings and fallback effort per model (shared with prepare_benchmark.py)."""
     if MODEL_KINDS[model] == "deepseek_effort":
         # temperature 1.0 / top_p 0.95 as the model card recommends (temperature 0 looped)
         sampling = dict(reasoning_effort=effort_arg(deepseek_effort), temperature=1.0, top_p=0.95)
         fallback = None if deepseek_fallback == "none" else effort_arg(deepseek_fallback)
+    elif MODEL_KINDS[model] == "openai_effort":
+        sampling = dict(reasoning_effort=gpt_oss_effort, temperature=0.0)
+        fallback = None if gpt_oss_fallback == "none" else gpt_oss_fallback
     else:
         sampling = dict(reasoning_effort=glm_effort, temperature=0.0)
         fallback = None if glm_fallback == "none" else glm_fallback
@@ -174,10 +178,15 @@ def main() -> int:
     p.add_argument("--deepseek-fallback-effort", default="5",
                    help="Retry DeepSeek once at this effort if the request hits the time limit or the "
                         "connection drops (default 5; 'none' disables)")
+    p.add_argument("--gpt-oss-reasoning-effort", choices=["low", "medium", "high"], default="high")
+    p.add_argument("--gpt-oss-fallback-effort", choices=["low", "medium", "none"], default="low",
+                   help="gpt-oss-120b effort for one retry after a time limit")
     p.add_argument("--max-tokens", type=int, default=DEFAULT_SETTINGS["max_tokens"])
     p.add_argument("--timeout", type=float, default=DEFAULT_SETTINGS["timeout"])
     p.add_argument("--max-seconds", type=float, default=880, help="The endpoint ends requests at ~900 s")
     p.add_argument("--workers", type=int, default=1, help="Parallel (exam, model) derivations (default 1)")
+    p.add_argument("--corrections", type=int, default=CORRECTIONS,
+                   help=f"Correction rounds after invalid output (default {CORRECTIONS}; 5 used once for gpt-oss on a 22-target exam)")
     p.add_argument("--force", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="List targets only; no API calls or writes")
     args = p.parse_args()
@@ -193,9 +202,11 @@ def main() -> int:
         settings, fallback = rubric_settings(
             model, glm_effort=args.glm_reasoning_effort, glm_fallback=args.glm_fallback_effort,
             deepseek_effort=args.deepseek_reasoning_effort, deepseek_fallback=args.deepseek_fallback_effort,
+            gpt_oss_effort=args.gpt_oss_reasoning_effort, gpt_oss_fallback=args.gpt_oss_fallback_effort,
             max_tokens=args.max_tokens, timeout=args.timeout, max_seconds=args.max_seconds)
         try:
-            return derive(exam, model, settings, force=args.force, dry_run=args.dry_run, fallback_effort=fallback)
+            return derive(exam, model, settings, force=args.force, dry_run=args.dry_run, fallback_effort=fallback,
+                          corrections=args.corrections)
         except (OSError, ValueError, KeyError) as exc:
             print(f"  {exam} {model}: cannot derive ({exc})", flush=True)
             return {"exam_id": exam, "model": model, "status": "failed", "error": str(exc)}

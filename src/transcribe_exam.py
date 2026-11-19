@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from item_schema import ExamItems, Problem  # noqa: E402
-from pdf_mc_answers import mc_answers  # noqa: E402
+from pdf_mc_answers import AMC_AMBIGUOUS, amc_boxes, mc_answers  # noqa: E402
 from swissai import MODELS, chat, image_part  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +112,25 @@ def sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+DOT_LEADER = re.compile(r"[.…\s]{10,}")
+
+
+def drop_dot_leaders(page: fitz.Page) -> int:
+    """Remove dotted answer lines ("........") from the page's text layer before rendering. Gemma and Qwen
+    copy the dots until max_tokens and never reach the next question (Kern/Teilchen MC exams, 2026-11-14).
+    Only dot-only text spans are removed; nothing is painted over, images and line art stay."""
+    n = 0
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                if DOT_LEADER.fullmatch(span["text"]) and span["text"].strip():
+                    page.add_redact_annot(fitz.Rect(span["bbox"]), fill=None)
+                    n += 1
+    if n:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    return n
+
+
 def render_pages(pdf: Path, out_dir: Path, prefix: str, dpi: int) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     doc = fitz.open(pdf)
@@ -119,6 +138,7 @@ def render_pages(pdf: Path, out_dir: Path, prefix: str, dpi: int) -> list[Path]:
     for i, page in enumerate(doc, 1):
         p = out_dir / f"{prefix}_p{i:02d}.png"
         if not p.exists():
+            drop_dot_leaders(page)
             page.get_pixmap(dpi=dpi).save(p)
         paths.append(p)
     return paths
@@ -126,6 +146,8 @@ def render_pages(pdf: Path, out_dir: Path, prefix: str, dpi: int) -> list[Path]:
 
 def looks_degenerate(text: str) -> bool:
     """Repetition loop detector: a page transcript should never be mostly one repeated token."""
+    if re.search(r"(.)\1{199}", text):  # e.g. dotted answer lines copied dot by dot: one "word"
+        return True
     words = text.split()
     if len(words) < 200:
         return False
@@ -261,12 +283,32 @@ def find_heading_by_words(md: str, heading: str) -> int:
     return -1
 
 
+AMC_QUESTION_LINE = re.compile(r"(?m)^\W{0,4}Question\s+(\d+)\b.*$")
+
+
+def amc_toc(md: str) -> Toc | None:
+    """Auto-multiple-choice sheets head every question "Question N" (MC and open ones alike); the table-of-contents
+    model skipped and renumbered them (Kern/Teilchen FS21, 2026-11-14), so the split is deterministic there: the
+    first "Question N" line per N, in increasing order."""
+    if AMC_AMBIGUOUS not in md:
+        return None
+    entries, seen = [], set()
+    for m in AMC_QUESTION_LINE.finditer(md):
+        if m.group(1) not in seen:
+            seen.add(m.group(1))
+            entries.append(TocEntry(problem_id=f"Q{m.group(1)}", heading=m.group(0).strip()))
+    nums = [int(e.problem_id[1:]) for e in entries]
+    return Toc(problems=entries) if len(entries) >= 5 and nums == sorted(nums) else None
+
+
 def split_problems(md: str, out: Path, tag: str) -> tuple[str, dict[str, str]]:
     """Split a transcript into top-level problems. The table of contents (verbatim heading lines) comes
     from a small model call; the text is cut at those lines. Falls back to 'Aufgabe N:' regex."""
     cache = out / f"toc_{tag}.json"
     if cache.exists():
         toc = Toc.model_validate_json(cache.read_text(encoding="utf-8"))
+    elif (toc := amc_toc(md)) is not None:
+        cache.write_text(toc.model_dump_json(indent=1), encoding="utf-8")
     else:
         toc, _ = ask_json(Toc, TOC_PROMPT, f"===== TRANSCRIPT ({tag}) =====\n{md}", out, f"toc_{tag}", 3000)
         cache.write_text(toc.model_dump_json(indent=1), encoding="utf-8")
@@ -469,14 +511,53 @@ def unwrap(data, model_cls):
 # Order by observed speed x reliability: gpt-oss-120b (fast, strong structured output) first;
 # GLM 5.3 is fast but elides long text. Last resort since 2026-10-24: DeepSeek V4.1 Flash (thinking off);
 # Qwen 3.5 was reliable but ~10 min per problem and from Oct 23 mostly timed out on the endpoint.
-STRUCTURE_CHAIN = ["RCP-AIaaS/openai/gpt-oss-120b", MODELS["structure"], "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash"]
+# Since 2026-11-14 the 1017 snapshot: the plain V4.1 Flash id returns 503 "No provider found".
+STRUCTURE_CHAIN = ["RCP-AIaaS/openai/gpt-oss-120b", MODELS["structure"], "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"]
 ATTEMPTS_PER_MODEL = 2
 
 
-def ask_json(model_cls, system: str, user: str, out: Path, tag: str, max_tokens: int, check=None):
+def rescale_points(data: dict, target: float | None) -> tuple[dict, str] | None:
+    """Last resort when every structuring model fails on point sums because the official solution's step points
+    do not add up to the total the exam prints (Statistical Physics FS26, 2026-11-14): keep the solution's
+    relative step points and scale them so that the steps sum to their part and the parts to the exam's total.
+    Only for factors between 0.5 and 2; the exam gets a note."""
+    parts = data.get("parts") or []
+    if not parts or not all(isinstance(p, dict) for p in parts):
+        return None
+    for pt in parts:
+        s = sum(float(st.get("points") or 0) for st in pt.get("rubric") or [])
+        if s > 0:
+            pt["points"] = s
+    total = sum(float(pt.get("points") or 0) for pt in parts)
+    target = target or float(data.get("points") or 0)
+    if total <= 0 or target <= 0 or not 0.5 <= target / total <= 2:
+        return None
+    f = target / total
+    for pt in parts:
+        steps = pt.get("rubric") or []
+        if steps and sum(float(st.get("points") or 0) for st in steps) > 0:
+            for st in steps:
+                st["points"] = round(float(st.get("points") or 0) * f, 2)
+            pt["points"] = round(sum(st["points"] for st in steps), 2)
+        else:
+            pt["points"] = round(float(pt.get("points") or 0) * f, 2)
+    diff = round(target - sum(pt["points"] for pt in parts), 2)
+    if diff:  # rounding remainder goes to the largest step of the largest part
+        pt = max(parts, key=lambda p: p["points"])
+        pt["points"] = round(pt["points"] + diff, 2)
+        if pt.get("rubric"):
+            st = max(pt["rubric"], key=lambda s: s["points"])
+            st["points"] = round(st["points"] + diff, 2)
+    data["points"] = target
+    return data, f"step points scaled by {f:.3f} (the solution's points sum to {total:g}, the exam prints {target:g})"
+
+
+def ask_json(model_cls, system: str, user: str, out: Path, tag: str, max_tokens: int, check=None, repair=None):
     """Call a structuring model, validate against a pydantic class; on repeated invalid output
-    (e.g. GLM eliding long texts with '...') fall back to the next model in STRUCTURE_CHAIN."""
+    (e.g. GLM eliding long texts with '...') fall back to the next model in STRUCTURE_CHAIN. If all fail,
+    `repair` (dict -> (dict, note) or None) may fix the latest outputs deterministically."""
     n = 0
+    raws = []
     for model in STRUCTURE_CHAIN:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         for attempt in range(ATTEMPTS_PER_MODEL):
@@ -498,8 +579,21 @@ def ask_json(model_cls, system: str, user: str, out: Path, tag: str, max_tokens:
                 err = str(exc)[:1500]
                 print(f"  {tag}: {model.split('/')[-1]} attempt {attempt + 1} invalid ({type(exc).__name__})")
                 (out / f"debug_{tag}_attempt{n}.txt").write_text(raw, encoding="utf-8")
+                raws.append(raw)
                 messages += [{"role": "assistant", "content": raw},
                              {"role": "user", "content": f"Your JSON was invalid:\n{err}\nReturn the complete corrected JSON object only."}]
+    for raw in reversed(raws if repair else []):
+        try:
+            fixed = repair(unwrap(json.loads(raw), model_cls))
+            if fixed is None:
+                continue
+            obj = model_cls.model_validate(fixed[0])
+            if check and check(obj):
+                continue
+        except (json.JSONDecodeError, ValidationError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        print(f"  {tag}: repaired ({fixed[1]})")
+        return obj, {"model": "repair", "in": 0, "out": 0, "s": 0, "attempts": n, "repaired": fixed[1]}
     raise SystemExit(f"{tag}: structuring failed with all models; see debug_{tag}_attempt*.txt")
 
 
@@ -531,6 +625,7 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
     else:  # regex fallback split: ids are the printed problem numbers
         pairs = {p: p for p in exam_probs if p in sol_probs}
     whole = sol_md.read_text(encoding="utf-8")
+    amc = amc_key(out)
     sol_probs = {p: (sol_probs[pairs[p]] if p in pairs else whole) for p in exam_probs}
     alignment = {p: pairs.get(p) for p in exam_probs}
     print(f"  solution alignment (exam -> solution): {alignment}")
@@ -570,6 +665,12 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
                 f"Set problems to an empty list.\n\n"
                 f"===== EXAM COVER PAGES =====\n{exam_front}")
     header, hs = ask_json(_Header, STRUCTURE_PROMPT, hdr_user, out, "header", 4000)
+    # Exams that print no points while the official solution does (Festkörper HS23, 2026-11-14): points come
+    # from the solution and the exam carries a note saying so.
+    points_from_solution = not POINT_VALUE.search(exam_md.read_text(encoding="utf-8")) and bool(POINT_VALUE.search(whole))
+    sol_points_hint = ("\n\nThe EXAM prints no points. Take each part's points from the OFFICIAL SOLUTION (the points it "
+                       "awards for that sub-question, i.e. the sum of its steps' points); the Problem's points are the sum "
+                       "of its parts." if points_from_solution else "")
 
     def one(n: str):
         cache = out / f"problem_{n}.json"
@@ -578,7 +679,8 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
         user = (f"Metadata: {json.dumps(meta, ensure_ascii=False)}\n\nJSON SCHEMA (one Problem):\n{schema_problem}\n\n"
                 f"Structure ONLY Aufgabe {n}. Return one Problem object.\n\n"
                 f"===== EXAM, Aufgabe {n} (transcribed) =====\n{exam_probs[n]}\n\n"
-                f"===== OFFICIAL SOLUTION, Aufgabe {n} (transcribed) =====\n{sol_probs.get(n, '(no solution found for this problem)')}")
+                f"===== OFFICIAL SOLUTION, Aufgabe {n} (transcribed) =====\n{sol_probs.get(n, '(no solution found for this problem)')}"
+                f"{sol_points_hint}{amc_hint(amc, n)}")
         expected = heading_points.get(n)
 
         def points_check(pr: Problem) -> str | None:
@@ -591,7 +693,10 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
                 return None
             return (f"The heading of Aufgabe {n} prints {expected:g} points, but your Problem has {pr.points:g}. Take each "
                     f"sub-question's points from the exam text so that the parts sum to {expected:g}.")
-        prob, st = ask_json(Problem, STRUCTURE_PROMPT, user, out, f"problem_{n}", 16000, check=points_check)
+        prob, st = ask_json(Problem, STRUCTURE_PROMPT, user, out, f"problem_{n}", 16000, check=points_check,
+                            repair=lambda d: rescale_points(d, expected))
+        if st.get("repaired"):  # kept next to the cached problem so a rebuild from cache still notes it
+            (out / f"problem_{n}.repair.txt").write_text(f"Aufgabe {n}: {st['repaired']}", encoding="utf-8")
         prob.problem_id = n  # the table-of-contents id is authoritative (unique across sections)
         st["rubric_source"] = enforce_rubric_source(prob, sol_probs.get(n, ""))
         cache.write_text(prob.model_dump_json(indent=1), encoding="utf-8")
@@ -612,7 +717,12 @@ def stage2(exam_md: Path, sol_md: Path, out: Path, meta: dict, force: bool, work
         for pt in pr.parts:
             if seen[pt.part_id] > 1:
                 pt.part_id = f"{pr.problem_id}.{pt.part_id}"
-    total_fix = fix_unprinted_total(header, problems, exam_front, heading_points, exam_md.read_text(encoding="utf-8"))
+    total_fix = fix_unprinted_total(header, problems, exam_front, heading_points, exam_md.read_text(encoding="utf-8"),
+                                    points_from_solution)
+    for f in sorted(out.glob("problem_*.repair.txt")):
+        if f.name[len("problem_"):-len(".repair.txt")] in exam_probs:
+            note = f.read_text(encoding="utf-8")
+            header.transcription_notes = f"{header.transcription_notes}; {note}" if header.transcription_notes else note
     items = ExamItems(**{**header.model_dump(), "problems": problems})
     mc_stats = apply_pdf_mc_answers(items, sol_md.parent)
     items_path.write_text(items.model_dump_json(indent=1), encoding="utf-8")
@@ -625,13 +735,19 @@ POINT_VALUE = re.compile(r"(\d+(?:[.,]5)?)(?:\s|\\[ ,;!]|\\(?:text|mathrm|mathbf
 
 
 def fix_unprinted_total(header, problems: list[Problem], front: str, heading_points: dict | None = None,
-                        exam_text: str = "") -> dict | None:
+                        exam_text: str = "", points_from_solution: bool = False) -> dict | None:
     """Some (old) exams print points per sub-question or problem but no exam total; the model then guesses
     one (or reports 0). If the reported total appears nowhere on the cover pages and there is no selection
     rule, the total is the sum of the problems. A reported total of 0 is only replaced when the exam prints
-    point values (every problem heading, or at least one per problem anywhere in the exam text); exams with
-    no points at all stay at 0."""
+    point values (every problem heading, or at least one per problem anywhere in the exam text) or when the
+    points come from the official solution (the exam prints none, the solution does); exams with no points
+    anywhere stay at 0."""
     total = sum(pr.points for pr in problems)
+    if points_from_solution and not header.selection_rule and total > 0:
+        note = "the exam prints no points; part points and the total are taken from the official solution"
+        header.transcription_notes = f"{header.transcription_notes}; {note}" if header.transcription_notes else note
+        old, header.total_points = header.total_points, total
+        return {"model_total": old, "set_to": total, "points_source": "solution"}
     if header.selection_rule or abs(header.total_points - total) < 1e-6:
         return None
     hp = heading_points or {}
@@ -656,13 +772,85 @@ def fix_unprinted_total(header, problems: list[Problem], front: str, heading_poi
     return {"model_total": t, "set_to": total}
 
 
+def solution_pdf(out: Path) -> Path | None:
+    prov = out / "provenance.json"
+    if not prov.exists() or "solution_pdf_path" not in prov.read_text(encoding="utf-8"):
+        return None
+    pdf = Path(json.loads(prov.read_text(encoding="utf-8"))["solution_pdf_path"])
+    return pdf if pdf.exists() else None
+
+
+def amc_key(out: Path) -> dict[str, list[tuple[str, bool]]]:
+    """Answer boxes of an auto-multiple-choice solution PDF ({} for every other exam)."""
+    pdf = solution_pdf(out)
+    if pdf is None or not any(AMC_AMBIGUOUS in page.get_text() for page in fitz.open(pdf)):
+        return {}
+    return amc_boxes(pdf)
+
+
+def amc_question(amc: dict, problem_id: str) -> list[tuple[str, bool]] | None:
+    m = re.search(r"\d+", problem_id)
+    key = amc.get(m.group()) if m else None
+    return key if key and len(key) > 1 and any(f for _, f in key) else None
+
+
+def amc_hint(amc: dict, problem_id: str) -> str:
+    """The answer key of one AMC question for the structuring prompt (open models only), as option positions."""
+    key = amc_question(amc, problem_id)
+    if key is None:
+        return ""
+    pos = ", ".join(str(i + 1) for i, (_, filled) in enumerate(key) if filled)
+    return (f"\n\nThis is ONE multiple_choice part (part_id '{re.search(r'[0-9]+', problem_id).group()}a') whose options "
+            f"are the {len(key)} boxed answers, in printed order, keyed A, B, C, ...; do not split it into several parts."
+            f"\nANSWER KEY, read from the filled boxes of the solution PDF: of the {len(key)} options of this question "
+            f"(in the order printed, without the final 'ambiguous' box) the correct one(s) are number {pos}. Use exactly "
+            f"these as the gold answer (their option keys; several as 'A,C'); do not include the 'ambiguous' box as an option.")
+
+
+def apply_amc_answers(items: ExamItems, amc: dict) -> dict:
+    """Set the gold answer of each single-MC-part AMC question from the filled solution boxes. Options are matched
+    to boxes by text when every option finds a distinct box (word overlap >= 0.5), else by printed order."""
+    words = lambda t: set(re.findall(r"[^\W\d_]{2,}|\d+", t.lower()))
+    applied = changed = by_text = skipped = 0
+    for pr in items.problems:
+        key = amc_question(amc, pr.problem_id)
+        mcs = [pt for pt in pr.parts if pt.type == "multiple_choice" and pt.options]
+        if key is None or len(mcs) != 1:
+            continue
+        pt = mcs[0]
+        pt.options = {k: v for k, v in pt.options.items() if "ambiguous" not in v.lower()}  # AMC's complaint box
+        opts = list(pt.options)
+        if len(opts) != len(key):
+            skipped += 1
+            pt.gold_answer.note = f"AMC key not applied: {len(opts)} options vs {len(key)} boxes in the solution PDF"
+            continue
+        order = list(range(len(opts)))
+        best = []
+        for k in opts:
+            o = words(pt.options[k])
+            sims = [len(o & words(t)) / max(1, min(len(o), len(words(t)))) if o and words(t) else 0.0 for t, _ in key]
+            best.append((max(range(len(key)), key=lambda j: sims[j]), max(sims)))
+        if len({j for j, _ in best}) == len(opts) and min(s for _, s in best) >= 0.5:
+            order = [j for j, _ in best]
+            by_text += 1
+        value = ",".join(k for k, j in zip(opts, order) if key[j][1])
+        if pt.gold_answer.value != value:
+            changed += 1
+            pt.gold_answer.note = "replaced by the filled boxes of the solution PDF (AMC)"
+        pt.gold_answer.kind, pt.gold_answer.value = "choice", value
+        applied += 1
+    return {"amc_applied": applied, "amc_changed_vs_model": changed, "amc_matched_by_text": by_text, "amc_skipped": skipped}
+
+
 def apply_pdf_mc_answers(items: ExamItems, out: Path) -> dict:
-    """Override MC gold answers with the deterministic bold-font extraction from the solution PDF."""
-    pdf = Path(json.loads((out / "provenance.json").read_text(encoding="utf-8"))["solution_pdf_path"]) \
-        if (out / "provenance.json").exists() and "solution_pdf_path" in (out / "provenance.json").read_text(encoding="utf-8") \
-        else None
-    if pdf is None or not pdf.exists():
+    """Override MC gold answers with the deterministic extraction from the solution PDF: bold options (Physik I)
+    or filled boxes (auto-multiple-choice sheets)."""
+    pdf = solution_pdf(out)
+    if pdf is None:
         return {"applied": 0, "note": "no solution pdf path"}
+    amc = amc_key(out)
+    if amc:
+        return apply_amc_answers(items, amc)
     gold = mc_answers(pdf)
     applied = changed = 0
     for pr in items.problems:

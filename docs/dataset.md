@@ -25,6 +25,25 @@ every exam passes `validate_items.py --require-source`. Stray-letter artifacts r
 text (e.g. 3 MC options in the first 64 exams); none found in gold answers.
 Note: `has_figure` is true for 69 % of the parts, because `figure_pages` is often set at problem level.
 
+## v2 (frozen 2026-11-14, pending Joan)
+40 exams, `configs/dataset_v2.json` (explicit `exams` list; `select` takes exactly those). 26 BSc exams reuse
+their v1 transcriptions from `data/dataset/work/` (same prompt t1.2, no new API calls); 14 new 3rd-year and
+MSc exams are transcribed with the same pipeline. Selection and rubric rules: `docs/decisions.md` (2026-11-14).
+
+**Released 2026-11-15**: `data/dataset/v2/` + `v2.zip` (no PDFs), 40 exams, 1268 parts, 0 excluded
+(`python -X utf8 src/build_dataset.py --config configs/dataset_v2.json release --zip`). Kern/Teilchen FS17
+(`lfnwh7pw`) was replaced by Festkörper HS23 `mqk25cuv` (3rd year now QM I 4, Kern/Teilchen 3, Festkörper 3).
+Rebuilt the same day with `language` set from the question text (22 German, 18 English exams; the model had
+labelled almost all "de") and `exam_id` taken from the config (3 had been rewritten by the model); no content change.
+Pipeline fixes made during the v2 run (details in `docs/decisions.md`, 2026-11-14 entry): DeepSeek fallback id
+(`-1017`), dotted answer lines removed before rendering + long-run loop check, Clebsch-Gordan reference page
+replaced by a fixed description, AMC answer keys read from the filled boxes of the solution PDF
+(`pdf_mc_answers.amc_boxes`, `transcribe_exam.apply_amc_answers`) with a deterministic "Question N" split,
+points from the solution when the exam prints none (Festkörper HS23 `gdcrhffv`), solution step points rescaled
+to the exam's problem total when they disagree (Statistical Physics FS26, Exercise 6, factor 0.758), and three
+point values of Kern/Teilchen FS23 corrected from the PDF text layer. Each such exam says so in
+`transcription_notes`. Page logs: `data/dataset/v2_*.log`.
+
 ## What v1 is
 Every written exam (`Exams`, `Old Exams`) with an official solution PDF in the 7 downloaded VMP
 courses: 120 exams (Physik I 32, Physik II 24, Mathematische Methoden I 18, Physik III 17,

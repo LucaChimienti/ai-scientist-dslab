@@ -132,6 +132,162 @@ Format: date — decision / question — status.
     PhysikIII/bzidfxle completed with a final batch score: `--input text` with gpt-oss-120b (low) 97.0 %,
     `--input text+figures` with Mistral Small 3.2 69.5 %.
 
+- 2026-11-09 — **Text-only evaluation v1 done** (`run_benchmark.py --input text`, 86 exams, 563 problems,
+  2515 parts; four batches in parallel 2026-11-07 23:11 to 2026-11-09 04:00). Local table:
+  `data/results/text_v1/results.md`; batch summaries under `data/mulidmodal_hanress_benchmark/<model>__text/`.
+
+  | Model | Score | DeepSeek / GLM judge | Strict | MC exact match | Unanswered | Fallbacks |
+  |---|---|---|---|---|---|---|
+  | Qwen 3.8 27B (thinking default) | 90.10 % | 91.42 / 88.79 % | 86.19 % | 74.8 % | 1 | 29 (5.2 %) |
+  | GLM 5.3 Flash (high) | 89.56 % | 90.79 / 88.34 % | 88.44 % | 70.1 % | 1 | 10 (1.8 %) |
+  | DeepSeek V4.1 Flash (default 50) | 89.22 % | 91.21 / 87.23 % | 81.89 % | 66.7 % | 7 | 51 (9.1 %) |
+  | Apertus 1.5 70B (no thinking) | 27.42 % | 28.80 / 26.05 % | 27.42 % | 39.7 % | 6 | none (no effort control) |
+
+  - Judges vs exact match on the 531 MC parts: both judges award exactly the exact-match points on
+    99.1–100 % of items for every model (judge validation for MC). The DeepSeek judge scores every model
+    2.5–4 points above the GLM judge; for DeepSeek itself the gap is ~1.5 points larger (possible mild
+    self-preference, report it). No sign of GLM-judge self-preference for GLM 5.3 Flash.
+  - Model failures (scored 0, as designed): Apertus loops (60–120k repeated characters) until the
+    CSCS-Inference deployment closes the stream at ~300 s; the reasoning models sometimes reason past
+    900 s or 65536 tokens even at low effort, mostly on very large problems (e.g. PhysikI/f93frali
+    Aufgabe 1, 20 parts). Harness idea: split very large problems into groups of parts.
+  - The CSCS-Inference deployments close streams at ~300 s: relevant for slow thinkers there (Kimi,
+    GLM 5.2, Apertus-thinking).
+  - Operational fixes made during the runs, none of which changes how answers are scored (commits
+    aff3fbb … 3c944a3): judge retries on read timeouts, dropped connections, streams closed without a
+    finish reason, generic server stream errors and one retry after a judge time limit; rate limits
+    retried for ~25 min with ±25 % jitter; quick connection failures wait instead of using attempts;
+    answer entries with extra fields or keyed by ID are normalised instead of rejected; numbered attempt
+    folders; `--exam-workers` runs several exams of a batch at once. Exams hit by harness or endpoint
+    failures were reset and redone (recorded under `repairs` in the batch summary; superseded files kept);
+    no problem lost to infrastructure remained.
+
+- 2026-11-14 — **Dataset v2: 40 exams with MSc** (Luca with Devos; frozen for now, to be confirmed with Joan).
+  Config `configs/dataset_v2.json` (explicit exam list), release to `data/dataset/v2/`.
+  - *Why*: the 86 v1 exams are all BSc, 56 % first-year (Physik I/II), all German; the three strong text
+    models score ~90 %. Aim: ~40 exams over all study years plus MSc, cheaper harness experiments.
+  - *Composition*: BSc 1st year 10 (Physik I 5, Physik II 5), 2nd year 12 (Physik III, Allgemeine Mechanik,
+    Mathematische Methoden I, Elektrodynamik 3 each), 3rd year 10 (QM I 4, Kern- und Teilchenphysik 3,
+    Festkörperphysik 2), MSc 8 (General Relativity 4, Quantum Optics 2, QFT I 1, Statistical
+    Physics 1). About 27 German, 13 English exams; 12 from 2023–2026.
+  - *BSc selection* (26 of the 86 v1 exams, transcriptions reused unchanged): (1) drop the 25 exams with a
+    suspect MC answer key (all three strong text v1 models give the same non-official answer on at least
+    one MC item; 56 items; likely transcription or answer-key errors, e.g. option labels 1–4 vs a–d); stated
+    as a pre-selection rule, it also removes some hard but correct items (limitation); (2) skip Old Exams and
+    practice exams; (3) per course prefer a high share of printed rubric points, then professor coverage,
+    then recency. Split 5/5/3/3/3/3/4 chosen by Luca.
+  - *MSc / 3rd year*: VMP catalogue of all 76 physics categories (2026-11-14): most MSc courses are examined
+    orally (only transcripts). Only 8 MSc written exams have an official solution, all taken. 3rd-year exams
+    chosen from Kern- und Teilchenphysik (6 usable; 4 taken), Festkörperphysik (3; 2 taken); the Dissertori FS16
+    scan (no text layer) is excluded. Written exams without official solution were downloaded but are not
+    used (no model-made gold answers). Spares: Kern/Teilchen `50gtop7x`, Festkörper `mqk25cuv`.
+  - *Rubrics* (Luca): **model-derived point splits are accepted** where the exam prints none, including
+    sub-problem maxima when only problem totals are printed (GR HS19/FS20, Kern/Teilchen FS21); several
+    judges each derive their own and the average dampens one model's bias. Consistent with the v1 adapter:
+    part maxima come from the dataset (printed, or split by the transcribing model when only problem totals
+    are printed); step splits without printed points are derived by each judge. No adapter change needed.
+  - *QM II FS26* (`nuxv1knl`) **swapped for Kern/Teilchen FS22** (`txo1vhcm`, Soter): its only PDF is the
+    official solution (same file uploaded as exam and solution), so `pages` / `text+figures` would show the
+    worked solution; dropping it keeps all three input modes on the same 40 exams.
+  - *Figure descriptions* (found 2026-11-14 in v1): page transcripts carry one-sentence `[FIGURE: …]` lines,
+    but structuring often drops them from the item text that text mode sends. Of 470 v1 problems with
+    figure pages, 181 keep a description, up to 161 lost one that exists in `exam.md`, 128 have none.
+    The text v1 results are therefore "text with partial figure descriptions" (report it). Decision (Luca):
+    for v2, re-attach the existing descriptions from `exam.md` to each problem deterministically (no new
+    vision pass).
+    Implemented 2026-11-14 in the adapter (d4, page map m3): `figure_descriptions` = the `[FIGURE: ...]` lines
+    of `exam.md` between the problem's heading and the next one that the item text does not already hold;
+    text mode prints them after the context and refuses older maps. On the 94 v1 exams: of 412 problems with
+    figure pages, 167 already had a description, 145 gain one, 100 still have none; all headings found.
+  - Decided (Luca): **`text+figures` input mode dropped** (code, CLI and README); modes are `pages` and `text`.
+  - *Transcription fixes during the v2 run* (2026-11-14): (1) the structuring last resort
+    `DeepSeek-V4.1-Flash` now returns 503 "No provider found" on the endpoint; switched to
+    `DeepSeek-V4.1-Flash-1017` (one exam had failed on it). (2) The Kern/Teilchen MC exams (and Quantum
+    Optics) print dotted answer lines; Gemma and Qwen copy the dots until `max_tokens` and drop the next
+    question (Kern/Teilchen FS21 lost 6 of 18 MC questions: problems summed to 75.5 of 90.5 points), and the
+    loop detector missed it (one dot run is one "word"). `render_pages` now removes dot-only text spans
+    before rendering (`drop_dot_leaders`; text only, nothing painted, no other word lost on any of the 105
+    affected pages, all in new exams) and `looks_degenerate` flags any run of 200 identical characters.
+    (3) Page 3 of all 4 Kern/Teilchen exams is the PDG Clebsch-Gordan table (1246 words of coefficients);
+    Gemma loops on it and a model-read table would carry unverifiable numbers, so it is replaced by one
+    fixed `[FIGURE: ...]` line that names the table and says it was not transcribed.
+    (4) *Kern/Teilchen answer keys*: the four exams are auto-multiple-choice (AMC) sheets whose solution fills
+    the correct boxes black; Gemma misreads them (no tick or, silently, a wrong one). `pdf_mc_answers.amc_boxes`
+    reads the filled boxes from the PDF vector graphics (no model); checked on FS21/FS22/FS23: every MC
+    question has the same number of boxes in exam and solution, at least one filled, and the option texts
+    match pairwise (overlap 1.0). The structuring prompt gets the key as option positions (open models only)
+    and `apply_amc_answers` sets it after structuring, matching options by text (else printed order); the
+    "ambiguous" complaint box is removed from the options. FS17 (`lfnwh7pw`) does not line up (its solution
+    is laid out differently) and is **replaced by Festkörper HS23 `mqk25cuv`** (Luca, 2026-11-14).
+    (5) *Points only in the solution* (Luca: yes): when the exam prints no points but the official solution
+    does (Festkörper HS23 `gdcrhffv`), part points and the total come from the solution, with a note.
+    (6) *Solution and exam point scales differ* (Statistical Physics FS26: solution steps sum to 20 / 33 where
+    the exam prints 18 / 25): when every structuring model fails, `rescale_points` keeps the solution's
+    relative step points and scales them to the exam's problem total (factor 0.5–2 only), with a note in
+    `transcription_notes`. Decided by Claude overnight under Luca's go-ahead; review.
+    (7) *AMC split*: the table-of-contents model skipped and renumbered the many short "Question N" items
+    (FS21: 18 of 27 found); for AMC sheets the split is now deterministic (`amc_toc`: first "Question N" line
+    per N), and the structuring hint says each boxed question is one MC part. (8) *Kern/Teilchen FS23*: Gemma
+    read the italic point values of Questions 1–3 as "β"; corrected in the page transcripts from the PDF text
+    layer (3, 2, 2 points; cover total 98).
+    Luca's rule for tonight: if 2–3 exams cannot be made to work, drop them (37–38 exams is fine).
+  - 2026-11-15 (Luca: fix): *language and exam_id labels set at release*. The header model labelled 120 of 124
+    exams "de" (in v2 18 English exams, all of GR, QFT, Quantum Optics, Kern/Teilchen, Physik III), and wrote
+    3 v2 `exam_id`s with umlauts/spaces that did not match their file paths. `build_dataset.py release` now
+    takes `exam_id` from the config and sets `language` from the question text (`exam_language`: per problem,
+    English if ≥70 % of German/English function words are English; German problems reach ~0.6, English ones
+    0.94+; "mixed" only when problems differ). v2 rebuilt: 22 de / 18 en exams (672 / 596 parts), content
+    unchanged. v1 left as released (its evaluation results refer to it); a v1 rebuild would apply the same rule.
+  - 2026-11-15 (Luca): *v2 published for the benchmark with figure descriptions*. `prepare_from_dataset.py`
+    takes `--benchmark-file`; v2 has its own list `data/prepared_solutions/benchmark_v2.txt` (40 exams; the v1
+    list `benchmark_exams.txt` keeps its 86). Page map m4 (adapter d5) also takes the `[FIGURE: ...]` lines on
+    a problem's recorded figure pages, not only between its heading and the next: 256 descriptions in 132 of
+    303 problems (m3: 118 in 63); 663 of the 840 figure-flagged parts get a description. The other 177 have no
+    description in the transcript at all (the vision model did not write one, or the flag comes from figure
+    pages without a figure). Decision: leave them undescribed. It is a known transcription limit, and one of
+    the reasons the page-image mode is the better input. The 26 reused exams' answers.json are unchanged; their
+    page maps moved from m2 to m4 (v1 text-mode results were run with m2/m3 maps).
+  - 2026-11-15 (Luca): *models for v2*: Qwen 3.8 27B, GLM 5.3 Flash, DeepSeek V4.1 Flash, Apertus 1.5 70B,
+    Gemma 4 31B, Nemotron 3 Super 120B, Mistral Small 3.2 24B (7). gpt-oss-120b and Kimi K2.7 are no longer
+    tested. *Third judge*: gpt-oss-120b, beside GLM 5.3 and DeepSeek V4.1 Flash.
+  - 2026-11-17 (Luca): *gpt-oss-120b wired as third judge* (`RUBRIC_MODELS` = `JUDGES` = DeepSeek, GLM 5.3,
+    gpt-oss; reasoning high, temperature 0, fallback low for rubric derivation; CLI `--gpt-oss-reasoning-effort`
+    / `--judge-gpt-oss-reasoning-effort`). It derives its own partial credit like the other two, so the
+    2026-10-27 "given parts only" restriction is not needed (since pipeline v1 the dataset's generated splits
+    are not used by any judge). **No same-family exclusion**: every judge grades every model, own family
+    included ("we value same judge/solver family as well"); self-preference is reported, not avoided. The
+    exam score is the mean of three judges; batch fingerprint `scored_multimodal_batch_v6_three_judges`
+    (old two-judge batches cannot be resumed with the new code). Probe: AllgemeineMechanik/5j8wyyn8, rubric
+    valid without corrections.
+  - 2026-11-17: *v2 rubrics derived* (`derive_rubrics.py --benchmark-file data/prepared_solutions/benchmark_v2.txt`,
+    log `data/prepared_solutions/derive_v2*.log`): 120/120 valid. DeepSeek and GLM 5.3: 26 reused from v1 (same
+    reference, settings and prompt), 12 derived, 2 with nothing to derive. gpt-oss-120b: 36 derived (6 after the
+    time-limit fallback to low), 3 with nothing to derive, 1 from the probe. gpt-oss failed twice on large exams
+    and needed two code changes: (1) `rubrics.merge` now drops extra items for real non-target parts instead of
+    rejecting the rubric (gpt-oss kept adding a one-point all-or-nothing part, Kern/Teilchen `txo1vhcm` 27d; those
+    parts keep their official grading); (2) `--corrections N` (default 2): `txo1vhcm` (22 targets) passed only with
+    5 correction rounds after 12 failed attempts, each with one different part wrong (point grid, step sum).
+    Physik II `zp1sx9lq` passed on a plain retry. `run_benchmark.py --dry-run` on the v2 list passes preflight.
+  - 2026-11-18 (Luca): *first v2 evaluation is text-only*. Nemotron 3 Super is gone from the endpoint (not in the
+    catalogue; both old IDs answer 503 "No provider found"; no rename found), so the text run has 7 models: GLM 5.3
+    Flash, DeepSeek V4.1 Flash, Qwen 3.8 27B, Apertus 1.5 70B, **Apertus 1.5 70B thinking**
+    (`CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking`, added), Gemma 4 31B, Mistral Small 3.2 24B.
+    Apertus thinking runs like the others (same prompt; JSON response format off, as for every Apertus thinking
+    run). Probe: on toy questions it writes a reasoning block, but on real exam problems it answered directly in
+    JSON with no reasoning block (also with an explicit think-first line, a system message, or `enable_thinking`;
+    a forced reasoning prefix ran to 16k tokens without an answer). Decision: run it as is; if it scores like
+    plain Apertus, report that thinking did not engage.
+  - 2026-11-18 (Luca: fix): *page map m5 (adapter d6): figure descriptions only from the problem's own section*.
+    m4 took every `[FIGURE: ...]` line on a problem's recorded figure pages; in v2 all 138 lines it added lay in
+    another problem's section and described that problem's figure (e.g. Physik III O1 got O2's Littrow-grating
+    diagram; 8 of 8 sampled were wrong; 65 descriptions sat on several problems). m5 keeps the section rule (m3)
+    and adds figure-page lines only when they lie in no problem's section. v2 republished: 118 descriptions in 63
+    problems, none shared; answers.json and rubrics unchanged (log `data/prepared_solutions/prepare_v2_m5.log`).
+    The m4 counts above (256 descriptions, 663/840 parts) are withdrawn; text mode gets fewer, but correct,
+    figure descriptions, and figures without one stay a known transcription gap.
+  - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
+    Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
+
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
   marks ("[0.5 Punkte]", "(1)"), so rubrics can be extracted from them. Verify on other

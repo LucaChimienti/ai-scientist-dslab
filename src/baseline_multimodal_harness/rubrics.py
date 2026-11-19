@@ -147,6 +147,12 @@ def merge(transcription: dict, derived: dict) -> dict:
         raise ValueError("Expected exactly one key: items")
     wanted = [t["question_id"] for t in targets(transcription)]
     supplied = [i.get("question_id") if isinstance(i, dict) else None for i in derived["items"]]
+    # Extra items for real non-target parts (e.g. a one-point part scored all-or-nothing) are dropped:
+    # those parts keep their official grading whatever the model wrote (gpt-oss-120b, 2026-11-17).
+    known = {a["question_id"] for a in transcription["answers"]}
+    if supplied != wanted and all(q in known for q in supplied) and [q for q in supplied if q in wanted] == wanted:
+        derived = {"items": [i for i in derived["items"] if i["question_id"] in wanted]}
+        supplied = wanted
     if supplied != wanted:
         raise ValueError(f"Derived items must be exactly the targets in order: expected {wanted}, got {supplied}")
     by_id = {i["question_id"]: i for i in derived["items"]}

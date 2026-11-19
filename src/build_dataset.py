@@ -1,7 +1,8 @@
 """Build the D-PHYS benchmark dataset: exam + official solution PDFs -> validated items -> frozen release.
 
-All settings come from a config file (configs/dataset_v1.json). Stages, each resumable:
-  select      list the exams the config selects (written exams with an official solution PDF)
+All settings come from a config file (configs/dataset_v1.json, configs/dataset_v2.json). Stages, each resumable:
+  select      list the exams the config selects (written exams with an official solution PDF, or the
+              config's explicit "exams" list)
   transcribe  run src/transcribe_exam.py on every selected exam that is not yet valid, validate it
               (src/validate_items.py --require-source), retry failures; model outputs are cached
               per page / per problem in the work dir, so reruns only redo what is missing
@@ -58,12 +59,17 @@ def year_term(semester: str | None) -> tuple[int | None, str | None]:
 
 
 def select(cfg: dict) -> list[dict]:
+    """Exams chosen by course + exam type, or, if the config lists "exams" (course/stem), exactly those."""
     cat = json.loads((RAW / "catalogue.json").read_text(encoding="utf-8"))["exams"]
+    listed = cfg.get("exams")
     rows = []
     for r in cat:
         stem = Path(r["filename"]).stem
         d = RAW / r["category_slug"]
-        if r["category_slug"] not in cfg["courses"] or r.get("examtype") not in cfg["exam_types"]:
+        if listed is not None:
+            if f"{r['category_slug']}/{stem}" not in listed:
+                continue
+        elif r["category_slug"] not in cfg["courses"] or r.get("examtype") not in cfg["exam_types"]:
             continue
         if not (d / r["filename"]).exists():
             continue
@@ -71,6 +77,12 @@ def select(cfg: dict) -> list[dict]:
             continue
         rows.append({"exam_id": f"{r['category_slug']}/{stem}", "course": r["category_slug"], "stem": stem,
                      "semester": r["displayname"], "professor": r.get("remark"), "examtype": r["examtype"]})
+    if listed is not None:
+        missing = sorted(set(listed) - {r["exam_id"] for r in rows})
+        if missing:
+            raise SystemExit(f"listed exams not in the catalogue or missing PDFs: {missing}")
+        rows.sort(key=lambda r: listed.index(r["exam_id"]))
+        return rows
     rows.sort(key=lambda r: (cfg["courses"].index(r["course"]), -(year_term(r["semester"])[0] or 0), r["stem"]))
     return rows
 
@@ -216,6 +228,26 @@ def rubric_source(steps: list[dict]) -> str:
     return src.pop() if len(src) == 1 else "mixed"
 
 
+# German / English function words; the transcribing model labelled nearly every exam "de" (v2 release, 2026-11-15)
+LANG_WORDS = {"de": set("und der die das ist mit für eine einer nicht sich auf wird sie den dem des ein wie zu bei".split()),
+              "en": set("the and of is with for a an that to are be this which what in on by".split())}
+
+
+def exam_language(data: dict) -> str | None:
+    """"de", "en" or "mixed" from the question text: a problem is English when at least 70 % of its function
+    words are English (German problems reach about 0.6, English ones 0.94+); problems with fewer than 10 such
+    words are not counted. None when no problem can be counted."""
+    labels = set()
+    for pr in data["problems"]:
+        text = " ".join([pr.get("context") or ""] + [pt["question"] + " " + " ".join(map(str, (pt.get("options") or {}).values()))
+                                                     for pt in pr["parts"]])
+        words = re.findall(r"[a-zäöüß]+", text.lower())
+        de, en = (sum(w in LANG_WORDS[k] for w in words) for k in ("de", "en"))
+        if de + en >= 10:
+            labels.add("en" if en / (de + en) >= 0.7 else "de")
+    return labels.pop() if len(labels) == 1 else "mixed" if labels else None
+
+
 def has_figure(pr: dict, pt: dict) -> bool:
     text = " ".join([pr.get("context") or "", pt.get("question") or "", json.dumps(pt.get("options") or {})])
     return bool(pt.get("figure_pages") or pr.get("figure_pages") or "[FIGURE" in text)
@@ -259,6 +291,8 @@ def cmd_release(cfg: dict, make_zip: bool) -> int:
             excluded.append({"exam_id": r["exam_id"], "reason": "invalid after corrections", "errors": rep["errors"][:5]})
             continue
         data = json.loads(ex.model_dump_json())
+        data["exam_id"] = r["exam_id"]  # the header model sometimes rewrote it ("Einführung in Kern- und ...")
+        data["language"] = exam_language(data) or data["language"]
         prov = json.loads((d / "provenance.json").read_text(encoding="utf-8"))
         year, term = year_term(r["semester"])
         structure_models = sorted({v.get("model") for v in (prov.get("stage2", {}).get("problems") or {}).values()
@@ -348,7 +382,7 @@ def datasheet(m: dict, parts: list[dict]) -> str:
              f"years {years[0] if years else '?'}–{years[-1] if years else '?'}.",
              f"- Rubric source (exams): {c['by_rubric_source_exams']}. Share of points from given rubric steps: {share}.",
              f"- Answer kinds (parts): {c['by_answer_kind']}.",
-             f"- Languages (parts): {c['by_language']}. Parts referring to a figure: {c['with_figure']}.",
+             f"- Languages (parts; from the question text, not the model's label): {c['by_language']}. Parts referring to a figure: {c['with_figure']}.",
              f"- Excluded (not transcribed or invalid): {len(m['excluded'])}. Corrections applied: {m['corrections_applied']}.",
              "", "| course | exams | parts | points | exams with grading marks | points from given steps |",
              "|---|---|---|---|---|---|"]
