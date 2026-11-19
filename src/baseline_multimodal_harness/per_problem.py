@@ -3,7 +3,7 @@
 The page map data/items/<course>/<stem>/problem_pages.json (written by prepare_from_dataset.py)
 holds question-side data only: problem titles, page numbers, part IDs, types and points, and the
 problem as transcribed in the dataset (context, questions, options, figure pages). Input modes:
-  pages         cover page + the problem's pages as images (multimodal models)
+  pages         front matter (all pages before the first problem) + the problem's pages as images
   text          the transcribed problem only, no images (any model, text-only included)
   text_figures  the transcribed problem + the exam pages holding its figures (multimodal models)
 All modes share the answer instructions, the JSON answer format and the checks, so their scores
@@ -42,9 +42,10 @@ from baseline_multimodal_harness.recovery import retryable_api_error
 INPUT_MODES = ("pages", "text", "text_figures")
 INTRO = {
     "pages": """Answer Problem {problem} of the physics exam shown in the attached page images.
-The images are the exam's cover page and the pages of this problem, in original page order; they
-may also show parts of neighbouring problems, which you must not answer. Read the text, equations,
-diagrams, and answer options directly from the images.""",
+The images are the exam's opening pages (cover, instructions and any formula sheet, up to the
+first problem) and the pages of this problem, in original page order; they may also show parts of
+other problems, which you must not answer. Read the text, equations, diagrams, and answer options
+directly from the images.""",
     "text": """Answer Problem {problem} of a physics exam, transcribed below.
 Figures are not shown; where the text contains a bracketed figure description, rely on it and on
 the problem text, make the most reasonable assumption if something is missing, and still answer.""",
@@ -77,9 +78,38 @@ with its listed type, as one valid JSON object. Double every LaTeX backslash ins
 MAX_ATTEMPTS = 3
 # Seconds, for HTTP 429 and 5xx, each varied by +-25 %; not counted as attempts (see eval.TRANSIENT_WAITS).
 TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
-POLICY = {"version": 2, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
+POLICY = {"version": 3, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
           "time_limit": "one retry at reasoning effort low when the model has an effort control, else attempts",
-          "failed_problem": "left unanswered; the judges award 0 for its parts"}
+          "failed_problem": "left unanswered; the judges award 0 for its parts",
+          "pages_input": "front matter (every page before the first problem's first page) + the problem's pages"
+                         " + a formula appendix printed after the problems (APPENDIX_PAGES)"}
+# Formula appendices printed AFTER the last problem (pages of a textbook's formula tables). The page
+# map gives them only to the last problem; every problem should see them, like the front matter.
+# Found 2026-11-08 by viewing every page that only the last problem sees, in all 86 exams.
+APPENDIX_PAGES = {"PhysikII/o5o8kxpx": [15, 16, 17], "PhysikII/mryagt1e": [12, 13, 14]}
+# Pages that must never reach a model: the exam PDF itself contains the official solutions. In
+# MathematischeMethodenderPhysikI/ui0tqriu pages 6-23 are "MMP 1 - Lösungsvorschlag", the correction
+# schemes and the grade scale (the exam is pages 1-5). Applied per problem and to whole-exam requests.
+EXCLUDED_PAGES = {"MathematischeMethodenderPhysikI/ui0tqriu": frozenset(range(6, 24))}
+POLICY["excluded_pages"] = {k: sorted(v) for k, v in EXCLUDED_PAGES.items()}
+
+
+def model_pages(exam_id: str, pages: list[Path]) -> list[Path]:
+    """The exam's page images (exam_pNN.png, in order) without EXCLUDED_PAGES, for whole-exam requests."""
+    excluded = EXCLUDED_PAGES.get(exam_id, frozenset())
+    return [p for n, p in enumerate(pages, 1) if n not in excluded]
+
+
+def front_pages(page_map: dict) -> list[int]:
+    """Pages 1 .. (first problem's first page - 1): cover, instructions, formula sheets.
+
+    The page map gives each problem page 1 (cover) + its heading page through the next heading's page
+    + its figure pages, so the first problem starts at the smallest page other than 1 in any problem.
+    Figure pages count: in 13 exams problem 1's own pages are all figure pages. On dataset v1 (86
+    exams) this shows every page with content to at least one request (PhysikII/af8o4a86 p3, a formula
+    sheet, was shown to none before). At least page 1 is returned."""
+    starts = [min(set(p["pages"]) - {1}) for p in page_map["problems"] if set(p["pages"]) - {1}]
+    return list(range(1, max(2, min(starts, default=2))))
 
 
 def prompt_template(mode: str = "pages") -> str:
@@ -259,6 +289,14 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
     if mode not in INPUT_MODES:
         raise ValueError(f"Unknown input mode: {mode}")
     page_map = load_map(folder, references, mode)
+    if mode == "pages":  # every request also shows the front matter and any appendix (POLICY["pages_input"])
+        front = set(front_pages(page_map)) | set(APPENDIX_PAGES.get(page_map["exam_id"], []))
+        page_map = {**page_map, "problems": [{**p, "pages": sorted(front | set(p["pages"]))}
+                                             for p in page_map["problems"]]}
+    excluded = EXCLUDED_PAGES.get(page_map["exam_id"], frozenset())  # solution pages: never shown (any mode)
+    page_map = {**page_map, "problems": [{**p, "pages": [n for n in p["pages"] if n not in excluded],
+                                          "figure_pages": [n for n in p.get("figure_pages", []) if n not in excluded]}
+                                         for p in page_map["problems"]]}
     names = [re.sub(r"[^\w.-]+", "_", p["problem_id"]) for p in page_map["problems"]]
     if len(set(names)) != len(names):
         raise ValueError("Problem IDs collide as folder names")

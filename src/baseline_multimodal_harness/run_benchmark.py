@@ -158,6 +158,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     fingerprint = {"mode": "scored_multimodal_batch_v5_two_judges", "answering": answering, "model": model,
                    **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
                    "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
+                   **({"excluded_pages": per_problem.POLICY["excluded_pages"]} if whole else {}),  # in POLICY otherwise
                    **({} if whole else {"fallback_settings": (lambda s: s and s.record(model))(
                        lower_effort(model, settings) if effort_fallback else None)}),
                    "settings": settings.record(model), "manifest_ids": ids,
@@ -237,7 +238,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                     entry['status'] = 'answering'
                     common.save_json(out / 'summary.json', summary)
                 result = run_with_recovery(
-                    lambda attempt, prompt: run_pngs(folder, exam_pages(folder), attempt,
+                    lambda attempt, prompt: run_pngs(folder, per_problem.model_pages(value, exam_pages(folder)), attempt,
                                                      model=model, settings=settings, prompt=prompt),
                     lambda: exam_runs(root, model, value) / common.run_id(),
                     references=json.loads(Path(snapshot['solution_path']).read_text(encoding='utf-8'))['answers'],

@@ -212,6 +212,17 @@ class WholeExamGradingTests(unittest.TestCase):
         with self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()):
             evaluation.grade_exam(self.answer, self.solution, self.out, dry_run=True)
 
+    def test_rubric_name_ignores_case_and_spacing_but_not_wording(self):
+        from baseline_multimodal_harness.eval_helpers.evaluate_exam import validate_result
+        solutions = TRANSCRIPTION['answers']
+        recased = judged(1)
+        recased['grades'][0]['rubric_name'] = 'Multiple  Choice 1a'  # GLM 5.3, pr2mjqw0
+        validate_result(recased, solutions)
+        renamed = judged(1)
+        renamed['grades'][0]['rubric_name'] = 'Free response 1a'
+        with self.assertRaisesRegex(ValueError, 'name or maximum differs'):
+            validate_result(renamed, solutions)
+
     def test_local_mc_check_unchanged(self):
         result = compare({'extra': dict(type='multiple_choice', answer='a')},
                          {'1': dict(type='multiple_choice', answer='b', max_points=2)})

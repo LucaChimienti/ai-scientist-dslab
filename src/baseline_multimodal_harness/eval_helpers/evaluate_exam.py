@@ -183,7 +183,11 @@ def validate_result(data, solutions: list[dict]) -> dict:
         if grade["rubric_item"] != item["rubric_item"]:
             raise ValueError(f"Grade {index}: expected {item['rubric_item']}, got {grade['rubric_item']!r}")
         maximum = number(item["max_points"])
-        if grade["rubric_name"] != item["rubric_name"] or number(grade["max_points"]) != maximum:
+        # Names compare ignoring case and spacing: GLM 5.3 (low) rewrote "Multiple choice 1.MC1" as
+        # "Multiple Choice 1.MC1" on every correction (MathematischeMethodenderPhysikI/pr2mjqw0,
+        # 2026-11-08), failing the exam; the item ID (checked above) and maximum stay exact.
+        if " ".join(str(grade["rubric_name"]).split()).casefold() != " ".join(item["rubric_name"].split()).casefold() \
+                or number(grade["max_points"]) != maximum:
             raise ValueError(f"{item['rubric_item']}: name or maximum differs from manifest")
         awarded = number(grade["awarded_points"])
         if awarded > maximum:

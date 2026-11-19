@@ -285,9 +285,32 @@ Every exam is preflighted before any answering request: published solution hash,
 provenance, page count, consecutive numbering, and image hashes must match.
 
 **Answering is per problem (default since 2026-11-07, `per_problem.py`).** Each problem
-is one request with the cover page and that problem's pages, from the page map
+is one request with the exam's front matter and that problem's pages, from the page map
 `data/items/<course>/<stem>/problem_pages.json` (written by `prepare_from_dataset.py`;
-question-side only: titles, page numbers, part IDs, types, points). The prompt lists the
+question-side only: titles, page numbers, part IDs, types, points). Front matter (since
+2026-11-08, policy version 3, `per_problem.front_pages`) is every page before the first
+problem's first page: cover, instructions and formula sheets. Before, only page 1 was added, and
+56 pages with content in the 86 exams reached no request, among them a formula sheet
+(PhysikII/af8o4a86 p3); now every page with content reaches at least one request, at about one
+extra image per request. Two exams print a formula appendix after the last problem, which the
+page map gives only to the last problem; `per_problem.APPENDIX_PAGES` adds it to every problem
+(PhysikII/o5o8kxpx pages 15-17, PhysikII/mryagt1e pages 12-14). The page map files are
+unchanged; the front matter and appendix are added when the request is built.
+
+**Exam PDFs that contain the official solutions (checked 2026-11-08: text search of every exam
+PDF for solution and grading markers, the two scanned exams and every page seen only by the last
+problem viewed).**
+- MathematischeMethodenderPhysikI/ui0tqriu: pages 6-23 are the solutions, correction schemes and
+  grade scale (the exam is pages 1-5). `per_problem.EXCLUDED_PAGES` keeps them out of every model
+  request, per problem and whole exam. Its transcription and rubrics are clean.
+- **PhysikIII/d0krekl3: still in the benchmark, but its metrics are not trustworthy; ignore or
+  report it separately.** Pages 13-29 of the exam PDF are the solutions, and the dataset located
+  the headings of problems 12, 14 and 15 there: the page map shows those problems solution pages,
+  and the dataset question text of problems 12 and 14 is solution text (in every input mode,
+  `--input text` included). The reference and rubrics of those problems are likely affected too.
+  Fix in the dataset build (exclude the solution pages before transcription), then re-export.
+
+The prompt lists the
 problem's part IDs and types, and the answers must use exactly those, so answers carry
 the dataset IDs and the local MC check can compare them. Up to `--answer-workers`
 (default 4) problems run in parallel. HTTP 429/5xx are retried after 30, 60, 120 and
@@ -324,7 +347,7 @@ format, checks and judges serve three inputs, so scores differ only by what the 
 
 | `--input` | the request shows | models | output folder |
 |---|---|---|---|
-| `pages` (default) | cover page + the problem's pages as images | multimodal | `<model>/` |
+| `pages` (default) | front matter (all pages before the first problem) + the problem's pages as images | multimodal | `<model>/` |
 | `text` | the problem as transcribed in dataset v1 (title, context, questions, options); figures not shown | any, text-only included | `<model>__text/` |
 | `text+figures` | the transcription + the exam pages holding the problem's figures (`figure_pages`) | multimodal | `<model>__text_figures/` |
 
