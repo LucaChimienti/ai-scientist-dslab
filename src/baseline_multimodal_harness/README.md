@@ -222,6 +222,24 @@ Dry runs inspect local PDFs only and do not create images/files or contact APIs.
   --resume data/mulidmodal_hanress_benchmark/<model-folder>/batches/<batch_id>
 ```
 
+**Run sets.** `--output-set NAME` writes the runs and the batch summary under `data/benchmark_sets/NAME/`
+(same layout: `<model>[__text]/<course>/<exam>/<run>/` and `<model>/batches/<batch_id>/`) instead of
+`data/mulidmodal_hanress_benchmark/`, e.g. for the validation set:
+
+```bash
+.venv/bin/python -u src/baseline_multimodal_harness/run_benchmark.py \
+  --benchmark-file data/prepared_solutions/validation_set_v1.txt \
+  --model RCP-AIaaS/zai-org/GLM-5.3-Flash --output-set validation_set_v1
+
+# Copy finished runs of these exams from earlier batches into the set (no API calls, source only read):
+.venv/bin/python src/baseline_multimodal_harness/import_runs_to_set.py \
+  --benchmark-file data/prepared_solutions/validation_set_v1.txt --set validation_set_v1 \
+  --batch data/mulidmodal_hanress_benchmark/<model-folder>/batches/<batch_id>/summary.json
+```
+
+Imported batches (`batches/imported_<source batch_id>/`) keep the judges they were graded with: the v1 runs
+imported into `validation_set_v1` have 2 judges (DeepSeek, GLM 5.3), new runs have 3.
+
 Model IDs must be in the reviewed image-capable registry in `models.py` and
 present in the live `/models` catalogue. Unknown or text-only IDs are rejected.
 The registry covers GLM 5.3 Flash, DeepSeek V4.1 Flash 1017, Qwen 3.8 27B / 3.5 397B / 3.6 35B, Kimi K2.7
