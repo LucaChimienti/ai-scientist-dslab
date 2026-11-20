@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 
 from baseline_multimodal_harness.mc_policy import is_multi_select
-from baseline_multimodal_harness.models import MODEL_KINDS, RUBRIC_MODELS, Settings
+from baseline_multimodal_harness.models import MODEL_KINDS, RUBRIC_MODELS, STUDY_JUDGE_SETTINGS, Settings
 from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 from baseline_multimodal_harness.text_llm import stream_json
 
@@ -51,7 +51,11 @@ def judge_settings(model: str, *, glm_reasoning_effort: str = JUDGE_EFFORT["glm"
                    deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
                    gpt_oss_reasoning_effort: str = JUDGE_EFFORT["gpt_oss"],
                    max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880) -> Settings:
-    """GLM 5.3 and gpt-oss-120b: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped)."""
+    """GLM 5.3 and gpt-oss-120b: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped).
+    Judge-study judges (models.STUDY_JUDGE_SETTINGS): temperature 0 with their recorded thinking settings."""
+    if model in STUDY_JUDGE_SETTINGS:
+        return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds, temperature=0.0,
+                        **STUDY_JUDGE_SETTINGS[model])
     if model not in JUDGES:
         raise ValueError(f"Not a reviewed judge: {model}")
     if MODEL_KINDS[model] == "deepseek_effort":
