@@ -162,8 +162,8 @@ def rubric_settings(model: str, *, glm_effort: str = "high", glm_fallback: str =
                     timeout: float = 180, max_seconds: float = 880) -> tuple[Settings, str | None]:
     """Step-2 settings and fallback effort per model (shared with prepare_benchmark.py)."""
     if model in STUDY_JUDGE_SETTINGS:  # judge study: the same settings as for grading, no effort fallback
-        return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds, temperature=0.0,
-                        **STUDY_JUDGE_SETTINGS[model]), None
+        return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds,
+                        **{"temperature": 0.0, **STUDY_JUDGE_SETTINGS[model]}), None
     if MODEL_KINDS[model] == "deepseek_effort":
         # temperature 1.0 / top_p 0.95 as the model card recommends (temperature 0 looped)
         sampling = dict(reasoning_effort=effort_arg(deepseek_effort), temperature=1.0, top_p=0.95)

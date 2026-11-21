@@ -50,15 +50,20 @@ MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
 
 # Judge study (2026-11-20): nine judges each derive their own rubric and grade the validation set.
 # The first three are the benchmark judges with their own settings (RUBRIC_MODELS, unchanged); the six
-# others use temperature 0, thinking on where it can be switched, default effort, and the same settings
+# others use temperature 0 (Gemma and Mistral 1.0, see below), thinking on where it can be switched, default effort, and the same settings
 # for derivation and grading. Probe 2026-11-20: all accept max_tokens 65536; Apertus 70B thinking
 # returned no reasoning on a one-line prompt (as on exam problems, 2026-11-18), Apertus 8B thinking,
 # Gemma 4 (enable_thinking) and Qwen 3.8 (enable_thinking) did reason; Mistral has no thinking.
 STUDY_JUDGE_SETTINGS = {
     "CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking": {},  # thinking deployment: its default is thinking
     "CSCS-Inference/swiss-ai/Apertus-v1.5-8B-thinking": {},
-    "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506": {},
-    "CSCS-Inference/google/gemma-4-31B-it": {"thinking": "on"},
+    # 2026-11-21 (user): rerun at temperature 1.0 for derivation and grading, as Gemma (4 of 12 rubrics had
+    # failed at 0). Its temperature-0 grades are kept under grades/judge_study_v1_mistral_temp0/.
+    "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506": {"temperature": 1.0},
+    # 2026-11-21: at temperature 0 all 8 failed derivations looped in the reasoning ("a. a. a. ...") until
+    # the ~300 s CSCS stream cut-off; rerun at temperature 1.0 (Google's recommended value) for derivation
+    # and grading. Its temperature-0 grades are kept under grades/judge_study_v1_gemma_temp0/.
+    "CSCS-Inference/google/gemma-4-31B-it": {"thinking": "on", "temperature": 1.0},
     "SwissAI-Research/Qwen/Qwen3.8-27B": {"thinking": "on"},
     "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro": {},
 }

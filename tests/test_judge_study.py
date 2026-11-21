@@ -30,7 +30,7 @@ class SettingsTests(unittest.TestCase):
     def test_new_judges_valid_and_same_for_rubrics(self):
         for model in STUDY_JUDGE_SETTINGS:
             judge, (derive, fallback) = judge_settings(model), rubric_settings(model)
-            self.assertEqual(judge.temperature, 0.0)
+            self.assertEqual(judge.temperature, 1.0 if "gemma" in model or "Mistral" in model else 0.0)
             self.assertEqual(judge.request_options(model), derive.request_options(model))
             self.assertIsNone(fallback)
         self.assertEqual(judge_settings("CSCS-Inference/google/gemma-4-31B-it").request_options(
