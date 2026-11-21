@@ -97,6 +97,9 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
     requested = settings
     feedback: list[dict] = []
     waits = list(TRANSIENT_WAITS)  # 2026-11-20 judge study: HTTP 429 under load flagged good derivations
+    # Without an effort fallback (judge-study models), a time limit or dropped stream is retried once with
+    # the same settings, as grading does (eval.TIME_LIMIT_RETRIES).
+    time_retries = 0 if fallback_effort else 1
     while True:
         attempt = folder / "runs" / common.run_id()
         entry["attempt"] = str(attempt)
@@ -114,6 +117,10 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
                 wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
                 print(f"  {model}: {type(exc).__name__}; retrying in {wait} s", flush=True)
                 time.sleep(wait)
+                continue
+            if time_retries and time_limited(exc):
+                time_retries -= 1
+                print(f"  {model}: {type(exc).__name__}; retrying once with the same settings", flush=True)
                 continue
             if fallback_effort and settings is requested and time_limited(exc):  # one retry (same effort allowed)
                 print(f"  {model}: {type(exc).__name__} at {settings.reasoning_effort}; retrying at {fallback_effort}", flush=True)

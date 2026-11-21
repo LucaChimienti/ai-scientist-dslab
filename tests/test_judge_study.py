@@ -30,7 +30,7 @@ class SettingsTests(unittest.TestCase):
     def test_new_judges_valid_and_same_for_rubrics(self):
         for model in STUDY_JUDGE_SETTINGS:
             judge, (derive, fallback) = judge_settings(model), rubric_settings(model)
-            self.assertEqual(judge.temperature, 1.0 if "gemma" in model or "Mistral" in model else 0.0)
+            self.assertEqual(judge.temperature, 0.0 if "Qwen" in model or "Kimi" in model else 1.0)
             self.assertEqual(judge.request_options(model), derive.request_options(model))
             self.assertIsNone(fallback)
         self.assertEqual(judge_settings("CSCS-Inference/google/gemma-4-31B-it").request_options(
@@ -67,6 +67,21 @@ class RateLimitTests(unittest.TestCase):
                 result = derive_rubrics.derive("PhysikI/abc", model, settings, root=Path(tmp), fallback_effort=fallback)
             self.assertEqual((result["status"], len(calls), sleep.call_count), ("derived", 2, 1))
             self.assertFalse((path.parent / "rubrics" / model_slug(model) / "human_review.json").exists())
+
+            def cut(n_failures):  # dropped streams: one same-settings retry when there is no effort fallback
+                def stream(request, out, validate, **kw):
+                    calls.append(1)
+                    if len(calls) <= n_failures:
+                        raise ValueError("Incomplete response: finish_reason=None")
+                    return validate(json.loads(json.dumps(good)))
+                return stream
+            for failures, status in ((1, "derived"), (2, "failed")):
+                calls.clear()
+                with patch.object(derive_rubrics, "stream_json", side_effect=cut(failures)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    result = derive_rubrics.derive("PhysikI/abc", model, settings, root=Path(tmp),
+                                                   fallback_effort=fallback, force=True)
+                self.assertEqual((result["status"], len(calls)), (status, 2))
 
 
 class StudyTests(unittest.TestCase):
