@@ -4,6 +4,9 @@ Usage:
   python -u src/baseline_multimodal_harness/judge_study.py --set validation_set_v1 \
       --benchmark-file data/prepared_solutions/validation_set_v1.txt [--judges ...] [--exams ...] [--dry-run]
 
+--rubric-from JUDGE: every judge grades with that judge's rubric (e.g. when some judges cannot derive
+one); give it its own --study name. Tables then carry rubric_judge.
+
 Answer sets: the exams of --benchmark-file in every batch summary of the set (batches/*/summary.json,
 e.g. the imported v1 runs); the newest batch per answer model wins. Each (judge, answer set) is graded
 per problem by eval.grade_with_judge into <run>/grades/<study>/<judge>/, with the judge settings of
@@ -62,11 +65,13 @@ def answer_sets(root: Path, run_set: str, ids: list[str]) -> list[dict]:
     return rows
 
 
-def grade_cell(row: dict, judge: str, study: str, root: Path, *, workers: int, dry_run: bool) -> dict:
+def grade_cell(row: dict, judge: str, study: str, root: Path, *, workers: int, dry_run: bool,
+               rubric_from: str | None = None) -> dict:
     from baseline_multimodal_harness.eval import grade_with_judge
     solution = common.prepared_path(root, row["exam_id"])
-    rubric = rubrics.rubric_path(solution, judge)
-    cell = {"answer_model": row["answer_model"], "exam_id": row["exam_id"], "judge": judge}
+    rubric_judge = rubric_from or judge  # default: each judge grades with the rubric it derived itself
+    rubric = rubrics.rubric_path(solution, rubric_judge)
+    cell = {"answer_model": row["answer_model"], "exam_id": row["exam_id"], "judge": judge, "rubric_judge": rubric_judge}
     if not rubric.exists() or (rubric.parent / "human_review.json").exists():
         return {**cell, "status": "missing_rubric"}
     out = row["run_dir"] / "grades" / study / model_slug(judge)
@@ -91,25 +96,26 @@ def write_tables(cells: list[dict], root: Path, folder: Path) -> None:
     with open(folder / "exam_scores.csv", "w", newline="", encoding="utf-8") as scores, \
             open(folder / "grades_long.csv", "w", newline="", encoding="utf-8") as grades:
         exam_writer, grade_writer = csv.writer(scores), csv.writer(grades)
-        exam_writer.writerow(["answer_model", "exam_id", "judge", "awarded", "max", "percentage", "human_review"])
-        grade_writer.writerow(["answer_model", "exam_id", "question_id", "type", "judge", "awarded", "max", "human_review"])
+        exam_writer.writerow(["answer_model", "exam_id", "judge", "rubric_judge", "awarded", "max", "percentage", "human_review"])
+        grade_writer.writerow(["answer_model", "exam_id", "question_id", "type", "judge", "rubric_judge", "awarded", "max",
+                               "human_review"])
         for cell in cells:
             if cell["status"] != "done":
                 continue
             report = json.loads(Path(cell["evaluation_path"]).read_text(encoding="utf-8"))
             flag = int(bool(report.get("human_review_recommended")))
-            exam_writer.writerow([cell["answer_model"], cell["exam_id"], cell["judge"], report["total_awarded_points"],
+            exam_writer.writerow([cell["answer_model"], cell["exam_id"], cell["judge"], cell["rubric_judge"], report["total_awarded_points"],
                                   report["total_max_points"], report["percentage"], flag])
             reference = json.loads(common.prepared_path(root, cell["exam_id"]).read_text(encoding="utf-8"))
             types = {a["question_id"]: a["type"] for a in reference["answers"]}
             for grade in report["grades"]:
                 grade_writer.writerow([cell["answer_model"], cell["exam_id"], grade["rubric_item"],
-                                       types.get(grade["rubric_item"], ""), cell["judge"], grade["awarded_points"],
+                                       types.get(grade["rubric_item"], ""), cell["judge"], cell["rubric_judge"], grade["awarded_points"],
                                        grade["max_points"], flag])
 
 
 def study(run_set: str, ids: list[str], judges: list[str], *, name: str = DEFAULT_STUDY, root: Path = ROOT,
-          workers: int = 4, exam_workers: int = 2, dry_run: bool = False) -> list[dict]:
+          workers: int = 4, exam_workers: int = 2, dry_run: bool = False, rubric_from: str | None = None) -> list[dict]:
     rows = answer_sets(root, run_set, ids)
     if not rows:
         raise ValueError(f"No completed answer sets for these exams in run set {run_set}")
@@ -118,7 +124,7 @@ def study(run_set: str, ids: list[str], judges: list[str], *, name: str = DEFAUL
 
     def run_judge(judge: str) -> None:
         def one(row):
-            cell = grade_cell(row, judge, name, root, workers=workers, dry_run=dry_run)
+            cell = grade_cell(row, judge, name, root, workers=workers, dry_run=dry_run, rubric_from=rubric_from)
             with lock:
                 cells.append(cell)
                 if cell["status"] not in {"done", "dry_run"}:
@@ -143,6 +149,8 @@ def main() -> int:
     p.add_argument("--exams", nargs="+", metavar="COURSE/EXAM", help="Subset of the benchmark file (e.g. a pilot)")
     p.add_argument("--judges", nargs="+", default=list(JUDGE_STUDY_MODELS), choices=list(JUDGE_STUDY_MODELS))
     p.add_argument("--study", default=DEFAULT_STUDY, help="Output folder name under grades/ and the set root")
+    p.add_argument("--rubric-from", choices=list(JUDGE_STUDY_MODELS),
+                   help="Every judge grades with this judge's rubric instead of its own (use a separate --study)")
     p.add_argument("--workers", type=int, default=4, help="Problems graded in parallel per answer set")
     p.add_argument("--exam-workers", type=int, default=2, help="Answer sets graded in parallel per judge")
     p.add_argument("--dry-run", action="store_true", help="Validate inputs only; no API calls or writes")
@@ -154,7 +162,7 @@ def main() -> int:
             p.error(f"Not in the benchmark file: {sorted(unknown)}")
         ids = [i for i in ids if i in args.exams]
     cells = study(args.set, ids, args.judges, name=args.study, workers=args.workers,
-                  exam_workers=args.exam_workers, dry_run=args.dry_run)
+                  exam_workers=args.exam_workers, dry_run=args.dry_run, rubric_from=args.rubric_from)
     counts = {}
     for cell in cells:
         counts[cell["status"]] = counts.get(cell["status"], 0) + 1

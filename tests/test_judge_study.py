@@ -139,6 +139,23 @@ class StudyTests(unittest.TestCase):
         evaluation = exam_runs(self.root, ANSWER_MODEL, "PhysikI/aaa", run_set="vs") / "run1/grades/js" / model_slug(judges[0])
         self.assertTrue((evaluation / "evaluation.json").exists())
 
+    def test_rubric_from_one_judge(self):
+        judges, rubric_judge = list(JUDGE_STUDY_MODELS[:3]), JUDGE_STUDY_MODELS[0]
+        used = []
+
+        def grade(answers, rubric, solution, out, judge, settings, **kw):
+            used.append((judge, rubric.parent.name))
+            return self.fake_grade(answers, rubric, solution, out, JUDGE_STUDY_MODELS[0], settings)
+        with patch("baseline_multimodal_harness.eval.grade_with_judge", side_effect=grade), \
+                patch.object(judge_study, "ROOT", self.root):
+            cells = judge_study.study("vs", EXAMS, judges, name="js_shared", root=self.root, rubric_from=rubric_judge)
+        self.assertEqual(len(cells), 6)
+        self.assertTrue(all(c["status"] == "done" and c["rubric_judge"] == rubric_judge for c in cells))
+        self.assertEqual({r for _, r in used}, {model_slug(rubric_judge)})  # the third judge has no rubric of its own
+        self.assertEqual({j for j, _ in used}, set(judges))
+        with open(benchmark_root(self.root, "vs") / "js_shared/exam_scores.csv", encoding="utf-8") as f:
+            self.assertEqual({r["rubric_judge"] for r in csv.DictReader(f)}, {rubric_judge})
+
 
 if __name__ == "__main__":
     unittest.main()
