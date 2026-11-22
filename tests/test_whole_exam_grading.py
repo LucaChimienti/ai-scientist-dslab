@@ -12,7 +12,7 @@ from baseline_multimodal_harness import eval as evaluation
 from baseline_multimodal_harness.derive_rubrics import derive
 from baseline_multimodal_harness.eval_helpers.check_mc import compare
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, build_request, judge_settings, manifest_items, problem_groups
-from baseline_multimodal_harness.models import DEEPSEEK, GLM53, GPT_OSS, Settings
+from baseline_multimodal_harness.models import DEEPSEEK, GLM53, KIMI, Settings
 from baseline_multimodal_harness.rubrics import rubric_path
 
 TRANSCRIPTION = {'exam_grading_rules': 'Folgefehler werden nicht bestraft.', 'answers': [
@@ -59,19 +59,19 @@ class WholeExamGradingTests(unittest.TestCase):
         self.assertEqual(build_request('PhysikI/abc123', rubric.read_bytes(), self.answer.read_bytes(),
                                        DEEPSEEK, judge_settings(DEEPSEEK))['extra_body'],
                          {'chat_template_kwargs': {'reasoning_effort': 100}})
-        gpt_oss = build_request('PhysikI/abc123', rubric_path(self.solution, GPT_OSS).read_bytes(), self.answer.read_bytes(),
-                                GPT_OSS, judge_settings(GPT_OSS))
-        self.assertEqual((gpt_oss['reasoning_effort'], gpt_oss['temperature']), ('high', 0.0))  # third judge: high
+        kimi = build_request('PhysikI/abc123', rubric_path(self.solution, KIMI).read_bytes(), self.answer.read_bytes(),
+                             KIMI, judge_settings(KIMI))
+        self.assertEqual(('reasoning_effort' in kimi, kimi['temperature']), (False, 0.0))  # third judge: deployment default
 
     def test_mean_of_judges_agreement_and_disagreement_flag(self):
-        results = {DEEPSEEK: judged(1), GLM53: judged(0), GPT_OSS: judged(1)}
+        results = {DEEPSEEK: judged(1), GLM53: judged(0), KIMI: judged(1)}
         def fake(request, out, references, timeout, max_seconds):
             return json.loads(json.dumps(results[request['model']]))
         with patch.object(evaluation, 'evaluate', side_effect=fake) as api, contextlib.redirect_stdout(io.StringIO()):
             report = evaluation.grade_exam(self.answer, self.solution, self.out, split=False)  # one request per exam
             self.assertEqual(api.call_count, 3)
             self.assertAlmostEqual(report['percentage'], 250 / 3)
-            self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0, GPT_OSS: 100.0})
+            self.assertEqual({m: j['percentage'] for m, j in report['per_judge'].items()}, {DEEPSEEK: 100.0, GLM53: 50.0, KIMI: 100.0})
             self.assertEqual(report['agreement']['exam_percentage_difference'], 50.0)
             self.assertEqual(report['agreement']['large_disagreement_item_ids'], ['2'])
             self.assertEqual(report['agreement']['exact_agreement_rate'], 0.5)
@@ -113,7 +113,7 @@ class WholeExamGradingTests(unittest.TestCase):
     def test_rate_limits_are_retried_and_invalid_grades_corrected(self):
         class RateLimitError(Exception):
             pass
-        calls = {DEEPSEEK: [], GLM53: [], GPT_OSS: []}
+        calls = {DEEPSEEK: [], GLM53: [], KIMI: []}
         def fake(request, out, references, timeout, max_seconds):
             sent = calls[request['model']]
             sent.append(request['messages'])
@@ -200,7 +200,7 @@ class WholeExamGradingTests(unittest.TestCase):
     def test_strict_score_and_batch_answering_metrics(self):
         from decimal import Decimal
         from baseline_multimodal_harness.run_benchmark import strict_percentage, update_score
-        results = {DEEPSEEK: judged(1), GLM53: judged(0), GPT_OSS: judged(1)}
+        results = {DEEPSEEK: judged(1), GLM53: judged(0), KIMI: judged(1)}
         def fake(request, out, references, timeout, max_seconds):
             return json.loads(json.dumps(results[request['model']]))
         with patch.object(evaluation, 'evaluate', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):

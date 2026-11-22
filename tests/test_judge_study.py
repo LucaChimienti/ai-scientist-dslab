@@ -17,9 +17,11 @@ EXAMS = ["PhysikI/aaa", "PhysikII/bbb"]
 
 
 class SettingsTests(unittest.TestCase):
-    def test_benchmark_judges_unchanged(self):
+    def test_benchmark_judges(self):
         self.assertEqual(JUDGES, RUBRIC_MODELS)
-        self.assertEqual(JUDGE_STUDY_MODELS[:3], RUBRIC_MODELS)
+        self.assertEqual(RUBRIC_MODELS, ("RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017", "CSCS-Inference/zai-org/GLM-5.3",
+                                         "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"))
+        self.assertTrue(set(RUBRIC_MODELS) <= set(JUDGE_STUDY_MODELS))
         self.assertEqual(len(set(JUDGE_STUDY_MODELS)), 9)
         expected = {"RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017": ("max", 1.0),
                     "CSCS-Inference/zai-org/GLM-5.3": ("low", 0.0), "RCP-AIaaS/openai/gpt-oss-120b": ("high", 0.0)}

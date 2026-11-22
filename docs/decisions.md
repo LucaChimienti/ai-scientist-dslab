@@ -287,6 +287,15 @@ Format: date — decision / question — status.
     figure descriptions, and figures without one stay a known transcription gap.
   - Hygiene note: during the MC check the official labels of the 56 suspect items were printed into a
     Claude Code session (closed model); reported to Luca. Comparisons now print counts/IDs only.
+  - 2026-11-22 (Joan): *third judge Kimi K3.1 Pro instead of gpt-oss-120b* (`RUBRIC_MODELS` = `JUDGES` =
+    DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 Pro). Judge study on validation set v1 (12 exams removed from v2,
+    4 answer models, 9 judges, all grading with Kimi's rubric; `data/benchmark_sets/validation_set_v1/
+    judge_study_v1_kimi_rubric/analysis.md`): gpt-oss was the strictest outlier (-7.9 points against the
+    judges' median, r 0.91; free response 83 % vs 94-97 % for the others), Kimi at the median (-0.1, r 0.98).
+    Kimi derived valid rubrics for all 12 validation exams (Apertus 70B/8B, Mistral and Gemma could not for
+    many). Settings: temperature 0, deployment default thinking, same for derivation and grading. Kimi
+    rubrics for the 40 v2 exams derived 2026-11-22; v2 batches graded with gpt-oss are not resumable (judge
+    fingerprint changed) and are not comparable with Kimi-judged scores.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point

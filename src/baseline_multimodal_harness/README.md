@@ -395,9 +395,10 @@ pages, described next. Batches of the two modes have different fingerprints.
 Each whole-exam request sends only that exam's PNGs in numeric order, all pages together,
 with the existing baseline prompt. Solutions and rubrics are never included.
 Each exam is graded immediately after answering by three judges, DeepSeek V4.1
-Flash 1017 at `max` effort, GLM 5.3 at `low` effort and gpt-oss-120b at `high` effort,
-temperature 0 (`JUDGE_EFFORT` in `eval_helpers/evaluate_exam.py`; gpt-oss added 2026-11-15),
-each with the rubric it derived itself. Every judge grades every model, its own family
+Flash 1017 at `max` effort, GLM 5.3 at `low` effort and Kimi K3.1 Pro at its deployment default
+(it thinks), temperature 0 except DeepSeek (`JUDGE_EFFORT` in `eval_helpers/evaluate_exam.py`, Kimi's settings
+in `models.STUDY_JUDGE_SETTINGS`), each with the rubric it derived itself. Kimi replaced gpt-oss-120b (third
+judge 2026-11-15 to 2026-11-22) after the judge study: gpt-oss graded ~8 points below the other judges. Every judge grades every model, its own family
 included: same-family grading is measured, not avoided. Each judge
 makes one request per problem (grouped by `problem_id`, else by the leading number of the
 question ID) that grades every item of that problem, multiple choice included; the

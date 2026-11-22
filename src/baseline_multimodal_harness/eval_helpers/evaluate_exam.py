@@ -15,11 +15,11 @@ from pathlib import Path
 import re
 
 from baseline_multimodal_harness.mc_policy import is_multi_select
-from baseline_multimodal_harness.models import MODEL_KINDS, RUBRIC_MODELS, STUDY_JUDGE_SETTINGS, Settings
+from baseline_multimodal_harness.models import JUDGE_STUDY_MODELS, MODEL_KINDS, RUBRIC_MODELS, STUDY_JUDGE_SETTINGS, Settings
 from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 from baseline_multimodal_harness.text_llm import stream_json
 
-JUDGES = RUBRIC_MODELS  # DeepSeek V4.1 Flash, GLM 5.3, gpt-oss-120b
+JUDGES = RUBRIC_MODELS  # DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 Pro (gpt-oss-120b until 2026-11-22)
 PROMPT_TEMPLATE = (Path(__file__).with_name("prompt.template.txt")).read_text(encoding="utf-8").strip()
 GRADE_FIELDS = ("rubric_item", "rubric_name", "max_points", "awarded_points", "explanation")
 RESULT_FIELDS = ("grades", "human_review_recommended", "human_review_reason")
@@ -56,7 +56,7 @@ def judge_settings(model: str, *, glm_reasoning_effort: str = JUDGE_EFFORT["glm"
     if model in STUDY_JUDGE_SETTINGS:
         return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds,
                         **{"temperature": 0.0, **STUDY_JUDGE_SETTINGS[model]})
-    if model not in JUDGES:
+    if model not in JUDGE_STUDY_MODELS:  # benchmark judges and the judge-study judges (gpt-oss included)
         raise ValueError(f"Not a reviewed judge: {model}")
     if MODEL_KINDS[model] == "deepseek_effort":
         sampling = dict(reasoning_effort=deepseek_reasoning_effort, temperature=1.0, top_p=0.95)

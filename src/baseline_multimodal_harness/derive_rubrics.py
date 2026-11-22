@@ -5,7 +5,7 @@ Usage:
   python -u src/baseline_multimodal_harness/derive_rubrics.py --exams PhysikI/wq2npp8i
   python -u src/baseline_multimodal_harness/derive_rubrics.py            # whole benchmark list
 
-Each model (default: DeepSeek V4.1 Flash 1017, GLM 5.3 and gpt-oss-120b) writes its own rubric to
+Each model (default: DeepSeek V4.1 Flash 1017, GLM 5.3 and Kimi K3.1 Pro) writes its own rubric to
 data/prepared_solutions/<course>/<stem>/rubrics/<model>/answers.json. Matching rubrics are
 reused; exams without derivation targets are copied without an API call. A failed or invalid
 derivation is not published and is flagged in human_review.json beside that model's rubric.

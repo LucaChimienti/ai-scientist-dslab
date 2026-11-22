@@ -13,12 +13,17 @@ DEFAULT_MODEL = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
 DEEPSEEK = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 GLM53 = "CSCS-Inference/zai-org/GLM-5.3"
 GPT_OSS = "RCP-AIaaS/openai/gpt-oss-120b"
+KIMI = "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"
 # Transcription as in harness v2 (d05cb56): GLM 5.3 Flash, effort high (= "default"), temperature 0.
 # DeepSeek (any effort) did not fit the ~900 s endpoint limit for whole-exam transcription.
 TRANSCRIPTION_MODEL = DEFAULT_MODEL
 # Rubric derivation and judging: each model derives its own rubric and grades with it.
 # gpt-oss-120b added as third judge 2026-11-15 (Luca), for dataset v2 and the judge-bias study.
-RUBRIC_MODELS = (DEEPSEEK, GLM53, GPT_OSS)
+# 2026-11-22 (Joan): third judge is Kimi K3.1 Pro instead of gpt-oss-120b. In the judge study on the
+# validation set (9 judges, shared Kimi rubric) gpt-oss was the strictest outlier (-7.9 points against the
+# judges' median, r 0.91) while Kimi sat at the median (-0.1, r 0.98) and derived valid rubrics for all
+# 12 exams. Kimi uses its judge-study settings (STUDY_JUDGE_SETTINGS) for derivation and grading.
+RUBRIC_MODELS = (DEEPSEEK, GLM53, KIMI)
 MULTIMODAL_MODELS = {
     DEFAULT_MODEL: "glm_effort",
     # Probed 2026-11-06: reads images; thinking on at effort 50 by default (vLLM recipe);
@@ -49,7 +54,7 @@ TEXT_ONLY_MODELS = {
 MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
 
 # Judge study (2026-11-20): nine judges each derive their own rubric and grade the validation set.
-# The first three are the benchmark judges with their own settings (RUBRIC_MODELS, unchanged); the six
+# The first three are the benchmark judges of 2026-11-15 with their own settings; the six
 # others use temperature 0 (Gemma, Mistral and Apertus 1.0, see below), thinking on where it can be switched, default effort, and the same settings
 # for derivation and grading. Probe 2026-11-20: all accept max_tokens 65536; Apertus 70B thinking
 # returned no reasoning on a one-line prompt (as on exam problems, 2026-11-18), Apertus 8B thinking,
@@ -70,7 +75,7 @@ STUDY_JUDGE_SETTINGS = {
     "SwissAI-Research/Qwen/Qwen3.8-27B": {"thinking": "on"},
     "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro": {},
 }
-JUDGE_STUDY_MODELS = (*RUBRIC_MODELS, *STUDY_JUDGE_SETTINGS)
+JUDGE_STUDY_MODELS = (DEEPSEEK, GLM53, GPT_OSS, *STUDY_JUDGE_SETTINGS)  # the nine judges of the study
 # vLLM encoder levels for DeepSeek V4.1 (the DeepSeek API maps names differently); sent as integers.
 DEEPSEEK_EFFORT = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 
