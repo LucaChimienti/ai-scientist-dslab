@@ -477,6 +477,54 @@ a validated whole-exam grade with an identical request is also reused. Interrupt
 attempts get new run folders. Each attempt is preserved, and failures do not block
 later exams. Resume the same batch to obtain the final full-coverage score.
 
+## Judge study (compare judges)
+
+Every judge in `models.JUDGE_STUDY_MODELS` (the 3 benchmark judges plus Apertus 1.5 70B/8B thinking,
+Mistral Small 3.2, Gemma 4 31B, Qwen 3.8 27B, Kimi K3.1 Pro) grades every answer set of a run set. The
+answer sets are the batch summaries under `data/benchmark_sets/<set>/` (e.g. the v1 runs imported with
+`import_runs_to_set.py`). Settings of the six extra judges: `models.STUDY_JUDGE_SETTINGS` (the same for
+rubric derivation and grading; the benchmark judges keep their own). No answering, only grading.
+
+```bash
+SET=validation_set_v1; LIST=data/prepared_solutions/validation_set_v1.txt
+JUDGES="CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking CSCS-Inference/swiss-ai/Apertus-v1.5-8B-thinking \
+  RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506 CSCS-Inference/google/gemma-4-31B-it \
+  SwissAI-Research/Qwen/Qwen3.8-27B RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"
+
+# 1. Each judge derives its own rubric (the benchmark judges already have theirs). A rubric that fails
+#    is flagged (human_review.json beside it); rerun to retry only those. Apertus used --corrections 5.
+.venv/bin/python -u src/baseline_multimodal_harness/derive_rubrics.py --benchmark-file $LIST --models $JUDGES --workers 6
+
+# 2a. Own rubrics: each judge grades with the rubric it derived (cells without one: missing_rubric).
+.venv/bin/python -u src/baseline_multimodal_harness/judge_study.py --set $SET --benchmark-file $LIST \
+  --study judge_study_v1 --exam-workers 1 --workers 4
+
+# 2b. Shared rubric: every judge grades with one judge's rubric (used because several judges could
+#     not derive valid rubrics). Copying that judge's 2a grades into the new study avoids regrading them.
+.venv/bin/python -u src/baseline_multimodal_harness/judge_study.py --set $SET --benchmark-file $LIST \
+  --rubric-from RCP-AIaaS/moonshotai/Kimi-K3.1-Pro --study judge_study_v1_kimi_rubric --exam-workers 1 --workers 4
+
+# 3. Tables (no API calls): bias, spread, r, MC vs free response, family preference, rubric effect.
+.venv/bin/python src/baseline_multimodal_harness/judge_study_analysis.py --set $SET \
+  --study judge_study_v1_kimi_rubric --compare-study judge_study_v1
+```
+
+- **Resume**: rerun the same `judge_study.py` command. Graded problems are reused, only missing or failed
+  cells call the API, and the tables are rewritten from all cells of that run (so always run it for all
+  judges, or the tables only hold the subset). Use `--dry-run` first: it checks rubrics, answers and settings.
+- **Long runs**: 48 answer sets x 9 judges took ~4.5 h. Start them detached so they survive a closed
+  session, e.g. `nohup setsid <script> > log 2>&1 < /dev/null &`; examples with retry passes (rerun after
+  30 min if cells failed) are in `data/benchmark_sets/validation_set_v1/run_judge_study_*.sh`. The
+  student cluster has several login nodes: `ps` only shows jobs on the node you are on; the logs are shared.
+- **Failures**: rate limits and server errors are retried inside each request (30 s ... 5 min); a time limit or
+  dropped stream once. The CSCS-Inference endpoint closes streams after ~300 s, so slow thinkers there can
+  fail repeatedly (Gemma 4 looped at temperature 0, Apertus 8B reasoned past it).
+- **Outputs**: per cell `<run>/grades/<study>/<judge>/evaluation.json` (grades with explanations,
+  `problems/` with raw requests and responses); per study `data/benchmark_sets/<set>/<study>/` with
+  `status.json`, `exam_scores.csv`, `grades_long.csv` and, from step 3, `analysis.md`, `judge_summary.csv`,
+  `judge_by_answer_model.csv`. Grades from an earlier setting of a judge are kept in
+  `grades/<study>_<judge>_temp0/`.
+
 ## Single-exam tools and evaluation
 
 The renamed package retains `baseline_png_harness.py`,
