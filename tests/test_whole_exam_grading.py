@@ -246,3 +246,15 @@ class WholeExamGradingTests(unittest.TestCase):
         result = compare({'extra': dict(type='multiple_choice', answer='a')},
                          {'1': dict(type='multiple_choice', answer='b', max_points=2)})
         self.assertEqual((result['awarded_points'], result['max_points'], result['unexpected_mc_ids']), (0, 2, ['extra']))
+
+
+class PointsToleranceTests(unittest.TestCase):
+    def test_float_sum_of_sixths_matches_judge_total(self):
+        from decimal import Decimal
+        from baseline_multimodal_harness.eval_helpers.evaluate_exam import number, same_points
+        # EinfhrungindieFestkrperphysik/gdcrhffv: 18 items of 1/6 point plus whole and half points.
+        maxima = [1 / 6] * 18 + [1, 1, 1, 0.75, 0.75] + [0.5] * 15
+        official = sum((number(v) for v in maxima), Decimal(0))
+        self.assertNotEqual(official, number(15.0))
+        self.assertTrue(same_points(official, number(15.0)))
+        self.assertFalse(same_points(official, number(14.5)))

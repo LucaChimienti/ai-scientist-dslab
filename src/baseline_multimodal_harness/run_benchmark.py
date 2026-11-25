@@ -28,7 +28,7 @@ from baseline_multimodal_harness.models import (Settings, add_generation_args, a
                                                  lower_effort, require_known, require_multimodal, settings_from_args)
 from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
-from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number, POINTS_TOLERANCE, same_points
 from baseline_multimodal_harness import per_problem, rubrics
 
 ANSWERING = ("per_problem", "whole_exam")
@@ -278,7 +278,8 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 publish(position, entry)
                 report = grade_exam(result, Path(snapshot["solution_path"]), grading_dir, **judge)
             awarded, maximum = number(report["total_awarded_points"]), number(report["total_max_points"])
-            if report.get("scope") != "full_exam" or maximum != number(snapshot["max_points"]) or awarded > maximum:
+            if report.get("scope") != "full_exam" or not same_points(maximum, number(snapshot["max_points"])) \
+                    or awarded > maximum + POINTS_TOLERANCE:
                 raise ValueError("Evaluation must cover the entire exam with valid points")
             if preflight(root, [value], answering, input_mode)[0] != snapshot:
                 raise ValueError("Prepared solutions changed during grading")

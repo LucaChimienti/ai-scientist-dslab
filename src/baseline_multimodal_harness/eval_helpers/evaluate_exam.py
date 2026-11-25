@@ -76,6 +76,16 @@ def number(value) -> Decimal:
     return result
 
 
+# Exam totals are compared with a tolerance: the official maximum is a Decimal sum of float item
+# maxima, a judge's total is a float. 2026-11-25: EinfhrungindieFestkrperphysik/gdcrhffv (18 items of
+# 1/6 point) sums to 14.99999999999999988 against the judges' 15.0, which failed the exam for every model.
+POINTS_TOLERANCE = Decimal("1e-9")
+
+
+def same_points(a: Decimal, b: Decimal) -> bool:
+    return abs(a - b) <= POINTS_TOLERANCE
+
+
 def numeric(value: Decimal) -> int | float:
     return int(value) if value == value.to_integral_value() else float(value)
 
