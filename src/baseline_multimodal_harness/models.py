@@ -39,6 +39,15 @@ MULTIMODAL_MODELS = {
     **{f"CSCS-Inference/swiss-ai/Apertus-v1.5-{size}{suffix}": "toggle"
        for size in ("8B", "70B") for suffix in ("", "-thinking")},
     **{f"RCP-AIaaS/swiss-ai/Apertus-v1.5-{size}": "toggle" for size in ("8B", "70B")},
+    # Probed 2026-11-20 (judge study): thinks by default (reasoning_content on a one-line prompt), accepts
+    # max_tokens 65536 and json_object output; thinking toggle not reviewed, so the deployment default is kept.
+    # Probed 2026-11-22: reads page images (PhysikI/29s6rtuc p2 transcribed verbatim, 2090 image tokens);
+    # moved from TEXT_ONLY_MODELS for the v2 pages benchmark.
+    # Probed 2026-11-22: top-level reasoning_effort accepts none (0 reasoning tokens), low, high and max;
+    # medium returns HTTP 500 ("supported values are high, low, max"), minimal and xhigh HTTP 400. The
+    # deployment default reasoned as long as high/max on a short problem. "default" sends nothing, so the
+    # judge requests (STUDY_JUDGE_SETTINGS, deployment default) are unchanged.
+    KIMI: "kimi_effort",
 }
 # Text input only (HTTP 400 "not a multimodal model" on images, or images ignored). The three below
 # were added 2026-11-07 with the controls the v0 text runner (src/answer_exams.py) used on them.
@@ -47,9 +56,6 @@ TEXT_ONLY_MODELS = {
     "CSCS-Inference/zai-org/GLM-5.2": "toggle",
     "CSCS-Inference/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16": "toggle",
     GPT_OSS: "openai_effort",  # accepts images but ignores them
-    # Probed 2026-11-20 (judge study): thinks by default (reasoning_content on a one-line prompt), accepts
-    # max_tokens 65536 and json_object output; thinking toggle not reviewed, so the deployment default is kept.
-    "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro": "provider_default",
 }
 MODEL_KINDS = {**MULTIMODAL_MODELS, **TEXT_ONLY_MODELS}
 
@@ -152,6 +158,15 @@ class Settings:
                 raise ValueError("gpt-oss effort must be low, medium, or high")
             if effort != "default":
                 result["reasoning_effort"] = effort
+        elif kind == "kimi_effort":
+            if effort not in {"default", "low", "high", "max"}:
+                raise ValueError("Kimi K3.1 effort must be low, high, or max")
+            if self.thinking == "off":
+                if effort != "default":
+                    raise ValueError("Reasoning effort cannot be selected with thinking off")
+                result["reasoning_effort"] = "none"
+            elif effort != "default":
+                result["reasoning_effort"] = effort
         elif kind == "qwen_effort":
             if effort not in {"default", "low", "medium", "xhigh"}:
                 raise ValueError("Qwen 3.8 effort must be low, medium, or xhigh")
@@ -188,6 +203,9 @@ class Settings:
                 else f"{self.reasoning_effort} ({DEEPSEEK_EFFORT.get(self.reasoning_effort) or int(self.reasoning_effort)})")
         elif kind == "openai_effort":
             effective = "provider_default (medium)" if self.reasoning_effort == "default" else self.reasoning_effort
+        elif kind == "kimi_effort":
+            effective = "off" if self.thinking == "off" else (
+                "provider_default" if self.reasoning_effort == "default" else self.reasoning_effort)
         elif kind == "qwen_effort":
             effective = "off" if self.thinking == "off" else (
                 "provider_default" if self.reasoning_effort == "default" else self.reasoning_effort)
@@ -198,7 +216,7 @@ class Settings:
         return {**asdict(self), "effective_reasoning": effective, "request_options": options}
 
 
-LOW_EFFORT_KINDS = {"glm_effort", "deepseek_effort", "qwen_effort", "openai_effort"}
+LOW_EFFORT_KINDS = {"glm_effort", "deepseek_effort", "qwen_effort", "openai_effort", "kimi_effort"}
 
 
 def lower_effort(model: str, settings: "Settings") -> "Settings | None":
@@ -225,7 +243,8 @@ def add_generation_args(parser) -> None:
                         help="Thinking toggle; auto preserves the deployment default")
     parser.add_argument("--reasoning-effort", type=effort_arg, default="default",
                         help="GLM: low/high/max (default high); Qwen 3.8: low/medium/xhigh; "
-                             "DeepSeek: low/high/xhigh/max or an integer 1-100; other models: default")
+                             "DeepSeek: low/high/xhigh/max or an integer 1-100; Kimi K3.1 Pro: low/high/max; "
+                             "other models: default")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=None, help="Nucleus sampling; omitted from requests by default")
     parser.add_argument("--timeout", type=float, default=180)
