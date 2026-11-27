@@ -222,6 +222,24 @@ Dry runs inspect local PDFs only and do not create images/files or contact APIs.
   --resume data/mulidmodal_hanress_benchmark/<model-folder>/batches/<batch_id>
 ```
 
+**Run sets.** `--output-set NAME` writes the runs and the batch summary under `data/benchmark_sets/NAME/`
+(same layout: `<model>[__text]/<course>/<exam>/<run>/` and `<model>/batches/<batch_id>/`) instead of
+`data/mulidmodal_hanress_benchmark/`, e.g. for the validation set:
+
+```bash
+.venv/bin/python -u src/baseline_multimodal_harness/run_benchmark.py \
+  --benchmark-file data/prepared_solutions/validation_set_v1.txt \
+  --model RCP-AIaaS/zai-org/GLM-5.3-Flash --output-set validation_set_v1
+
+# Copy finished runs of these exams from earlier batches into the set (no API calls, source only read):
+.venv/bin/python src/baseline_multimodal_harness/import_runs_to_set.py \
+  --benchmark-file data/prepared_solutions/validation_set_v1.txt --set validation_set_v1 \
+  --batch data/mulidmodal_hanress_benchmark/<model-folder>/batches/<batch_id>/summary.json
+```
+
+Imported batches (`batches/imported_<source batch_id>/`) keep the judges they were graded with: the v1 runs
+imported into `validation_set_v1` have 2 judges (DeepSeek, GLM 5.3), new runs have 3.
+
 Model IDs must be in the reviewed image-capable registry in `models.py` and
 present in the live `/models` catalogue. Unknown or text-only IDs are rejected.
 The registry covers GLM 5.3 Flash, DeepSeek V4.1 Flash 1017, Qwen 3.8 27B / 3.5 397B / 3.6 35B, Kimi K2.7
@@ -287,9 +305,32 @@ Every exam is preflighted before any answering request: published solution hash,
 provenance, page count, consecutive numbering, and image hashes must match.
 
 **Answering is per problem (default since 2026-11-07, `per_problem.py`).** Each problem
-is one request with the cover page and that problem's pages, from the page map
+is one request with the exam's front matter and that problem's pages, from the page map
 `data/items/<course>/<stem>/problem_pages.json` (written by `prepare_from_dataset.py`;
-question-side only: titles, page numbers, part IDs, types, points). The prompt lists the
+question-side only: titles, page numbers, part IDs, types, points). Front matter (since
+2026-11-08, policy version 3, `per_problem.front_pages`) is every page before the first
+problem's first page: cover, instructions and formula sheets. Before, only page 1 was added, and
+56 pages with content in the 86 exams reached no request, among them a formula sheet
+(PhysikII/af8o4a86 p3); now every page with content reaches at least one request, at about one
+extra image per request. Two exams print a formula appendix after the last problem, which the
+page map gives only to the last problem; `per_problem.APPENDIX_PAGES` adds it to every problem
+(PhysikII/o5o8kxpx pages 15-17, PhysikII/mryagt1e pages 12-14). The page map files are
+unchanged; the front matter and appendix are added when the request is built.
+
+**Exam PDFs that contain the official solutions (checked 2026-11-08: text search of every exam
+PDF for solution and grading markers, the two scanned exams and every page seen only by the last
+problem viewed).**
+- MathematischeMethodenderPhysikI/ui0tqriu: pages 6-23 are the solutions, correction schemes and
+  grade scale (the exam is pages 1-5). `per_problem.EXCLUDED_PAGES` keeps them out of every model
+  request, per problem and whole exam. Its transcription and rubrics are clean.
+- **PhysikIII/d0krekl3: still in the benchmark, but its metrics are not trustworthy; ignore or
+  report it separately.** Pages 13-29 of the exam PDF are the solutions, and the dataset located
+  the headings of problems 12, 14 and 15 there: the page map shows those problems solution pages,
+  and the dataset question text of problems 12 and 14 is solution text (in every input mode,
+  `--input text` included). The reference and rubrics of those problems are likely affected too.
+  Fix in the dataset build (exclude the solution pages before transcription), then re-export.
+
+The prompt lists the
 problem's part IDs and types, and the answers must use exactly those, so answers carry
 the dataset IDs and the local MC check can compare them. Up to `--answer-workers`
 (default 4) problems run in parallel. HTTP 429/5xx are retried after 30, 60, 120 and
@@ -327,7 +368,7 @@ format, checks and judges serve two inputs, so scores differ only by what the mo
 
 | `--input` | the request shows | models | output folder |
 |---|---|---|---|
-| `pages` (default) | cover page + the problem's pages as images | multimodal | `<model>/` |
+| `pages` (default) | front matter (all pages before the first problem) + the problem's pages as images | multimodal | `<model>/` |
 | `text` | the problem as transcribed in the dataset (title, context, figure descriptions, questions, options); no images | any, text-only included | `<model>__text/` |
 
 The transcription comes from the page map (map version m5), which carries only what a
@@ -354,9 +395,10 @@ pages, described next. Batches of the two modes have different fingerprints.
 Each whole-exam request sends only that exam's PNGs in numeric order, all pages together,
 with the existing baseline prompt. Solutions and rubrics are never included.
 Each exam is graded immediately after answering by three judges, DeepSeek V4.1
-Flash 1017 at `max` effort, GLM 5.3 at `low` effort and gpt-oss-120b at `high` effort,
-temperature 0 (`JUDGE_EFFORT` in `eval_helpers/evaluate_exam.py`; gpt-oss added 2026-11-15),
-each with the rubric it derived itself. Every judge grades every model, its own family
+Flash 1017 at `max` effort, GLM 5.3 at `low` effort and Kimi K3.1 Pro at its deployment default
+(it thinks), temperature 0 except DeepSeek (`JUDGE_EFFORT` in `eval_helpers/evaluate_exam.py`, Kimi's settings
+in `models.STUDY_JUDGE_SETTINGS`), each with the rubric it derived itself. Kimi replaced gpt-oss-120b (third
+judge 2026-11-15 to 2026-11-22) after the judge study: gpt-oss graded ~8 points below the other judges. Every judge grades every model, its own family
 included: same-family grading is measured, not avoided. Each judge
 makes one request per problem (grouped by `problem_id`, else by the leading number of the
 question ID) that grades every item of that problem, multiple choice included; the
@@ -435,6 +477,54 @@ hashes, and saved output hashes. Saved answers are reused if only grading failed
 a validated whole-exam grade with an identical request is also reused. Interrupted or failed answer
 attempts get new run folders. Each attempt is preserved, and failures do not block
 later exams. Resume the same batch to obtain the final full-coverage score.
+
+## Judge study (compare judges)
+
+Every judge in `models.JUDGE_STUDY_MODELS` (the 3 benchmark judges plus Apertus 1.5 70B/8B thinking,
+Mistral Small 3.2, Gemma 4 31B, Qwen 3.8 27B, Kimi K3.1 Pro) grades every answer set of a run set. The
+answer sets are the batch summaries under `data/benchmark_sets/<set>/` (e.g. the v1 runs imported with
+`import_runs_to_set.py`). Settings of the six extra judges: `models.STUDY_JUDGE_SETTINGS` (the same for
+rubric derivation and grading; the benchmark judges keep their own). No answering, only grading.
+
+```bash
+SET=validation_set_v1; LIST=data/prepared_solutions/validation_set_v1.txt
+JUDGES="CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking CSCS-Inference/swiss-ai/Apertus-v1.5-8B-thinking \
+  RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506 CSCS-Inference/google/gemma-4-31B-it \
+  SwissAI-Research/Qwen/Qwen3.8-27B RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"
+
+# 1. Each judge derives its own rubric (the benchmark judges already have theirs). A rubric that fails
+#    is flagged (human_review.json beside it); rerun to retry only those. Apertus used --corrections 5.
+.venv/bin/python -u src/baseline_multimodal_harness/derive_rubrics.py --benchmark-file $LIST --models $JUDGES --workers 6
+
+# 2a. Own rubrics: each judge grades with the rubric it derived (cells without one: missing_rubric).
+.venv/bin/python -u src/baseline_multimodal_harness/judge_study.py --set $SET --benchmark-file $LIST \
+  --study judge_study_v1 --exam-workers 1 --workers 4
+
+# 2b. Shared rubric: every judge grades with one judge's rubric (used because several judges could
+#     not derive valid rubrics). Copying that judge's 2a grades into the new study avoids regrading them.
+.venv/bin/python -u src/baseline_multimodal_harness/judge_study.py --set $SET --benchmark-file $LIST \
+  --rubric-from RCP-AIaaS/moonshotai/Kimi-K3.1-Pro --study judge_study_v1_kimi_rubric --exam-workers 1 --workers 4
+
+# 3. Tables (no API calls): bias, spread, r, MC vs free response, family preference, rubric effect.
+.venv/bin/python src/baseline_multimodal_harness/judge_study_analysis.py --set $SET \
+  --study judge_study_v1_kimi_rubric --compare-study judge_study_v1
+```
+
+- **Resume**: rerun the same `judge_study.py` command. Graded problems are reused, only missing or failed
+  cells call the API, and the tables are rewritten from all cells of that run (so always run it for all
+  judges, or the tables only hold the subset). Use `--dry-run` first: it checks rubrics, answers and settings.
+- **Long runs**: 48 answer sets x 9 judges took ~4.5 h. Start them detached so they survive a closed
+  session, e.g. `nohup setsid <script> > log 2>&1 < /dev/null &`; examples with retry passes (rerun after
+  30 min if cells failed) are in `data/benchmark_sets/validation_set_v1/run_judge_study_*.sh`. The
+  student cluster has several login nodes: `ps` only shows jobs on the node you are on; the logs are shared.
+- **Failures**: rate limits and server errors are retried inside each request (30 s ... 5 min); a time limit or
+  dropped stream once. The CSCS-Inference endpoint closes streams after ~300 s, so slow thinkers there can
+  fail repeatedly (Gemma 4 looped at temperature 0, Apertus 8B reasoned past it).
+- **Outputs**: per cell `<run>/grades/<study>/<judge>/evaluation.json` (grades with explanations,
+  `problems/` with raw requests and responses); per study `data/benchmark_sets/<set>/<study>/` with
+  `status.json`, `exam_scores.csv`, `grades_long.csv` and, from step 3, `analysis.md`, `judge_summary.csv`,
+  `judge_by_answer_model.csv`. Grades from an earlier setting of a judge are kept in
+  `grades/<study>_<judge>_temp0/`.
 
 ## Single-exam tools and evaluation
 

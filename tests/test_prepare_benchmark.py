@@ -24,7 +24,7 @@ class PrepareBenchmarkTests(unittest.TestCase):
                 patch.object(pb.common, 'save_json'), contextlib.redirect_stdout(io.StringIO()):
             summary = pb.run(['A/ok', 'A/bad'])
         self.assertEqual({d[0] for d in derived}, {'A/ok'})
-        self.assertEqual({(d[2], d[3]) for d in derived}, {('50', '5'), ('high', 'low')})  # DeepSeek, GLM 5.3
+        self.assertEqual({(d[2], d[3]) for d in derived}, {('50', '5'), ('high', 'low'), ('default', None)})  # DeepSeek, GLM 5.3, Kimi
         self.assertEqual(summary['ready'], ['A/ok'])
         self.assertEqual(summary['needs_human_review'], ['A/bad'])
         self.assertEqual(summary['exams'][1]['rubrics'], {})

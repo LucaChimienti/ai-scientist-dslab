@@ -23,6 +23,21 @@ class ThinkingModesTests(unittest.TestCase):
             with self.subTest(effort=effort):
                 self.assertEqual(Settings(reasoning_effort=effort).record(GLM)['effective_reasoning'], effort)
 
+    def test_kimi_k31_effort_levels_and_unchanged_default(self):
+        k31 = 'RCP-AIaaS/moonshotai/Kimi-K3.1-Pro'
+        self.assertNotIn('reasoning_effort', Settings().request_options(k31))  # judge requests unchanged
+        self.assertEqual(Settings().record(k31)['effective_reasoning'], 'provider_default')
+        for effort in ('low', 'high', 'max'):
+            with self.subTest(effort=effort):
+                self.assertEqual(Settings(reasoning_effort=effort).request_options(k31)['reasoning_effort'], effort)
+                self.assertEqual(Settings(reasoning_effort=effort).record(k31)['effective_reasoning'], effort)
+        self.assertEqual(Settings(thinking='off').request_options(k31)['reasoning_effort'], 'none')
+        for effort in ('medium', 'xhigh'):
+            with self.subTest(effort=effort), self.assertRaises(ValueError):
+                Settings(reasoning_effort=effort).request_options(k31)
+        from baseline_multimodal_harness.models import lower_effort
+        self.assertEqual(lower_effort(k31, Settings(reasoning_effort='high')).reasoning_effort, 'low')
+
     def test_qwen_uses_top_level_effort_and_template_toggle(self):
         for effort in ('low', 'medium', 'xhigh'):
             with self.subTest(effort=effort):

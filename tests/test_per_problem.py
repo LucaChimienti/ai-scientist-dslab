@@ -77,6 +77,49 @@ class PerProblemTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             problem_pages(EXAM, self.work, 7)  # transcript and rendering disagree
 
+    def test_front_matter_before_the_first_problem_is_shown_with_every_problem(self):
+        # Problem 1 starts on page 3: page 2 (instructions or a formula sheet) used to reach no request.
+        late = TRANSCRIPT.replace("<!-- page 2 -->\n**Aufgabe 1", "<!-- page 2 -->\nFormeln\n<!-- page 3 -->\n**Aufgabe 1", 1)
+        late = late.replace("<!-- page 3 -->\nmore\n", "", 1)
+        (self.work / "exam.md").write_text(late, encoding="utf-8")
+        self.write_map()
+        data = json.loads(per_problem.map_path(self.folder).read_text(encoding="utf-8"))
+        self.assertEqual([p["pages"] for p in data["problems"]], [[1, 3, 4, 6], [1, 4, 5, 6]])
+        self.assertEqual(per_problem.front_pages(data), [1, 2])
+        seen = {}
+        def fake(folder, pages, out, *, model, settings, validator, prompt, page_labels, require_pages):
+            ids = [line.split('"')[1] for line in prompt.splitlines() if line.startswith('- "') and line.endswith('points')]
+            seen[ids[0][0]] = [p.name for p in pages]
+            value = {"answers": [{"question_id": i, "type": "multiple_choice" if i == "1a" else "free_response",
+                                  "answer": "b" if i == "1a" else "x"} for i in ids]}
+            out.mkdir(parents=True)
+            (out / "answers.json").write_text(json.dumps(value), encoding="utf-8")
+            (out / "provenance.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+            return out / "answers.json"
+        with patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            per_problem.answer_exam(self.folder, REFERENCES, Path(self.tmp.name) / "run", model=MODEL,
+                                    settings=per_problem.Settings())
+        self.assertEqual(seen["1"], ["exam_p01.png", "exam_p02.png", "exam_p03.png", "exam_p04.png", "exam_p06.png"])
+        self.assertEqual(seen["2"], ["exam_p01.png", "exam_p02.png", "exam_p04.png", "exam_p05.png", "exam_p06.png"])
+        self.assertEqual(per_problem.front_pages({"problems": [{"pages": [1]}]}), [1])  # one-page exam
+        seen.clear()  # an appendix page listed in APPENDIX_PAGES (page 5, before only problem 2's) goes to every problem
+        with patch.dict(per_problem.APPENDIX_PAGES, {"PhysikI/abc": [5]}), \
+                patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            per_problem.answer_exam(self.folder, REFERENCES, Path(self.tmp.name) / "run2", model=MODEL,
+                                    settings=per_problem.Settings())
+        self.assertEqual(seen["1"], ["exam_p01.png", "exam_p02.png", "exam_p03.png", "exam_p04.png",
+                                     "exam_p05.png", "exam_p06.png"])
+        self.assertEqual(seen["2"], ["exam_p01.png", "exam_p02.png", "exam_p04.png", "exam_p05.png", "exam_p06.png"])
+        seen.clear()  # solution pages in the exam PDF (pages 5-6 here) never reach the model
+        with patch.dict(per_problem.EXCLUDED_PAGES, {"PhysikI/abc": frozenset({5, 6})}), \
+                patch.object(per_problem, "run_pngs", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            per_problem.answer_exam(self.folder, REFERENCES, Path(self.tmp.name) / "run3", model=MODEL,
+                                    settings=per_problem.Settings())
+            whole = per_problem.model_pages("PhysikI/abc", per_problem.exam_pages(self.folder))
+        self.assertEqual(seen["1"], ["exam_p01.png", "exam_p02.png", "exam_p03.png", "exam_p04.png"])
+        self.assertEqual(seen["2"], ["exam_p01.png", "exam_p02.png", "exam_p04.png"])
+        self.assertEqual([p.name for p in whole], [f"exam_p0{n}.png" for n in range(1, 5)])
+
     def test_one_request_per_problem_merged_with_dataset_ids(self):
         self.write_map()
         calls = []

@@ -33,7 +33,7 @@ from baseline_multimodal_harness.baseline_png_harness import validate_answers, w
 from baseline_multimodal_harness.eval_helpers.check_mc import compare, load, solution_for_exam, answer_for_exam
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import (
     GRADE_FIELDS, JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE, RESULT_FIELDS, RESULT_SCHEMA, build_request, check_grades,
-    evaluate, judge_settings, number, problem_groups, validate_result)
+    evaluate, judge_settings, number, problem_groups, same_points, validate_result)
 from baseline_multimodal_harness.models import Settings, effort_arg
 from baseline_multimodal_harness.output_paths import benchmark_root, exam_runs, exam_id_from_folder, model_slug
 from baseline_multimodal_harness import rubrics
@@ -276,10 +276,8 @@ def grade_exam(answer_path: Path, solution_path: Path, out: Path, *, judges: tup
         return {}
     with ThreadPoolExecutor(len(judges)) as pool:
         reports = dict(zip(judges, pool.map(grade_judge, judges)))
-    # Reports store their maximum as a float: 18 parts of 1/6 point sum to 14.99999999999999988 as
-    # Decimals but 15.0 as a float (Festkörper gdcrhffv, v2 text runs 2026-11-19), so compare floats.
     for model, report in reports.items():
-        if number(report["total_max_points"]) != number(float(maximum)):
+        if not same_points(number(report["total_max_points"]), maximum):
             raise ValueError(f"{model}: graded maximum differs from official maximum")
     percentage = sum(r["percentage"] for r in reports.values()) / len(reports)
     combined = {"scope": "full_exam", "aggregation": "mean_of_judge_percentages", "percentage": percentage,

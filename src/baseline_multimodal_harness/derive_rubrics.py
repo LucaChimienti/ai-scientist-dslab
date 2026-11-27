@@ -5,7 +5,7 @@ Usage:
   python -u src/baseline_multimodal_harness/derive_rubrics.py --exams PhysikI/wq2npp8i
   python -u src/baseline_multimodal_harness/derive_rubrics.py            # whole benchmark list
 
-Each model (default: DeepSeek V4.1 Flash 1017, GLM 5.3 and gpt-oss-120b) writes its own rubric to
+Each model (default: DeepSeek V4.1 Flash 1017, GLM 5.3 and Kimi K3.1 Pro) writes its own rubric to
 data/prepared_solutions/<course>/<stem>/rubrics/<model>/answers.json. Matching rubrics are
 reused; exams without derivation targets are copied without an API call. A failed or invalid
 derivation is not published and is flagged in human_review.json beside that model's rubric.
@@ -15,15 +15,19 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import random
 import sys
+import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
-from baseline_multimodal_harness.models import RUBRIC_MODELS, MODEL_KINDS, Settings, available_models, effort_arg
+from baseline_multimodal_harness.models import (RUBRIC_MODELS, MODEL_KINDS, STUDY_JUDGE_SETTINGS, Settings,
+                                                 available_models, effort_arg)
 from baseline_multimodal_harness import rubrics
+from baseline_multimodal_harness.eval import TRANSIENT_WAITS, transient
 from baseline_multimodal_harness.text_llm import stream_json, time_limited
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -92,6 +96,10 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
         return {**entry, "status": "no_derivation_needed"}
     requested = settings
     feedback: list[dict] = []
+    waits = list(TRANSIENT_WAITS)  # 2026-11-20 judge study: HTTP 429 under load flagged good derivations
+    # Without an effort fallback (judge-study models), a time limit or dropped stream is retried once with
+    # the same settings, as grading does (eval.TIME_LIMIT_RETRIES).
+    time_retries = 0 if fallback_effort else 1
     while True:
         attempt = folder / "runs" / common.run_id()
         entry["attempt"] = str(attempt)
@@ -104,6 +112,16 @@ def derive(exam: str, model: str, settings: Settings, *, root: Path = ROOT, forc
                                  timeout=settings.timeout, max_seconds=settings.max_seconds)
             break
         except Exception as exc:
+            # rate limit / server error: wait and resend, not an attempt (time limits keep the fallback below)
+            if transient(exc) and not time_limited(exc) and waits:
+                wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
+                print(f"  {model}: {type(exc).__name__}; retrying in {wait} s", flush=True)
+                time.sleep(wait)
+                continue
+            if time_retries and time_limited(exc):
+                time_retries -= 1
+                print(f"  {model}: {type(exc).__name__}; retrying once with the same settings", flush=True)
+                continue
             if fallback_effort and settings is requested and time_limited(exc):  # one retry (same effort allowed)
                 print(f"  {model}: {type(exc).__name__} at {settings.reasoning_effort}; retrying at {fallback_effort}", flush=True)
                 entry["fallback_from"] = {"effort": settings.reasoning_effort, "error_type": type(exc).__name__,
@@ -150,6 +168,9 @@ def rubric_settings(model: str, *, glm_effort: str = "high", glm_fallback: str =
                     gpt_oss_fallback: str = "low", max_tokens: int = 65536,
                     timeout: float = 180, max_seconds: float = 880) -> tuple[Settings, str | None]:
     """Step-2 settings and fallback effort per model (shared with prepare_benchmark.py)."""
+    if model in STUDY_JUDGE_SETTINGS:  # judge study: the same settings as for grading, no effort fallback
+        return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds,
+                        **{"temperature": 0.0, **STUDY_JUDGE_SETTINGS[model]}), None
     if MODEL_KINDS[model] == "deepseek_effort":
         # temperature 1.0 / top_p 0.95 as the model card recommends (temperature 0 looped)
         sampling = dict(reasoning_effort=effort_arg(deepseek_effort), temperature=1.0, top_p=0.95)

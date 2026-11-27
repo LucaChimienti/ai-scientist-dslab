@@ -15,11 +15,11 @@ from pathlib import Path
 import re
 
 from baseline_multimodal_harness.mc_policy import is_multi_select
-from baseline_multimodal_harness.models import MODEL_KINDS, RUBRIC_MODELS, Settings
+from baseline_multimodal_harness.models import JUDGE_STUDY_MODELS, MODEL_KINDS, RUBRIC_MODELS, STUDY_JUDGE_SETTINGS, Settings
 from baseline_multimodal_harness.scoring_rules import is_all_or_nothing
 from baseline_multimodal_harness.text_llm import stream_json
 
-JUDGES = RUBRIC_MODELS  # DeepSeek V4.1 Flash, GLM 5.3, gpt-oss-120b
+JUDGES = RUBRIC_MODELS  # DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 Pro (gpt-oss-120b until 2026-11-22)
 PROMPT_TEMPLATE = (Path(__file__).with_name("prompt.template.txt")).read_text(encoding="utf-8").strip()
 GRADE_FIELDS = ("rubric_item", "rubric_name", "max_points", "awarded_points", "explanation")
 RESULT_FIELDS = ("grades", "human_review_recommended", "human_review_reason")
@@ -51,8 +51,12 @@ def judge_settings(model: str, *, glm_reasoning_effort: str = JUDGE_EFFORT["glm"
                    deepseek_reasoning_effort: str = JUDGE_EFFORT["deepseek"],
                    gpt_oss_reasoning_effort: str = JUDGE_EFFORT["gpt_oss"],
                    max_tokens: int = 65536, timeout: float = 180, max_seconds: float = 880) -> Settings:
-    """GLM 5.3 and gpt-oss-120b: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped)."""
-    if model not in JUDGES:
+    """GLM 5.3 and gpt-oss-120b: temperature 0. DeepSeek: temperature 1.0 / top_p 0.95 (temperature 0 looped).
+    Judge-study judges (models.STUDY_JUDGE_SETTINGS): temperature 0 with their recorded thinking settings."""
+    if model in STUDY_JUDGE_SETTINGS:
+        return Settings(max_tokens=max_tokens, timeout=timeout, max_seconds=max_seconds,
+                        **{"temperature": 0.0, **STUDY_JUDGE_SETTINGS[model]})
+    if model not in JUDGE_STUDY_MODELS:  # benchmark judges and the judge-study judges (gpt-oss included)
         raise ValueError(f"Not a reviewed judge: {model}")
     if MODEL_KINDS[model] == "deepseek_effort":
         sampling = dict(reasoning_effort=deepseek_reasoning_effort, temperature=1.0, top_p=0.95)
@@ -70,6 +74,16 @@ def number(value) -> Decimal:
     if not result.is_finite() or result < 0:
         raise ValueError(f"Invalid points: {value!r}")
     return result
+
+
+# Exam totals are compared with a tolerance: the official maximum is a Decimal sum of float item
+# maxima, a judge's total is a float. 2026-11-25: EinfhrungindieFestkrperphysik/gdcrhffv (18 items of
+# 1/6 point) sums to 14.99999999999999988 against the judges' 15.0, which failed the exam for every model.
+POINTS_TOLERANCE = Decimal("1e-9")
+
+
+def same_points(a: Decimal, b: Decimal) -> bool:
+    return abs(a - b) <= POINTS_TOLERANCE
 
 
 def numeric(value: Decimal) -> int | float:
@@ -187,7 +201,11 @@ def validate_result(data, solutions: list[dict]) -> dict:
         if grade["rubric_item"] != item["rubric_item"]:
             raise ValueError(f"Grade {index}: expected {item['rubric_item']}, got {grade['rubric_item']!r}")
         maximum = number(item["max_points"])
-        if grade["rubric_name"] != item["rubric_name"] or number(grade["max_points"]) != maximum:
+        # Names compare ignoring case and spacing: GLM 5.3 (low) rewrote "Multiple choice 1.MC1" as
+        # "Multiple Choice 1.MC1" on every correction (MathematischeMethodenderPhysikI/pr2mjqw0,
+        # 2026-11-08), failing the exam; the item ID (checked above) and maximum stay exact.
+        if " ".join(str(grade["rubric_name"]).split()).casefold() != " ".join(item["rubric_name"].split()).casefold() \
+                or number(grade["max_points"]) != maximum:
             raise ValueError(f"{item['rubric_item']}: name or maximum differs from manifest")
         awarded = number(grade["awarded_points"])
         if awarded > maximum:

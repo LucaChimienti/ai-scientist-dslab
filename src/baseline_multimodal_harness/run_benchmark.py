@@ -28,7 +28,7 @@ from baseline_multimodal_harness.models import (Settings, add_generation_args, a
                                                  lower_effort, require_known, require_multimodal, settings_from_args)
 from baseline_multimodal_harness.output_paths import model_root, exam_runs
 from baseline_multimodal_harness.eval import grade_exam
-from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGE_EFFORT, JUDGES, PROMPT_TEMPLATE as JUDGE_PROMPT, RESULT_SCHEMA as GRADE_SCHEMA, judge_settings, number, POINTS_TOLERANCE, same_points
 from baseline_multimodal_harness import per_problem, rubrics
 
 ANSWERING = ("per_problem", "whole_exam")
@@ -87,6 +87,8 @@ NOT_FINGERPRINTED = {"workers"}  # parallelism does not change grades; resume ma
 
 
 def update_score(summary: dict) -> None:
+    # The judges this batch was graded with (older batches, and runs imported from them, had two).
+    judges = list(summary.get("fingerprint", {}).get("judges") or JUDGES)
     completed = [e for e in summary["exams"] if e["status"] == "completed"]
     values = [Decimal(str(e["percentage"])) for e in completed]
     partial = float(sum(values) / len(values)) if values else None
@@ -98,7 +100,7 @@ def update_score(summary: dict) -> None:
     full = len(completed) == len(summary["exams"])
     summary["per_judge_benchmark_score_percent"] = {
         judge: float(sum(Decimal(str(e["per_judge_percentage"][judge])) for e in completed) / len(completed))
-        for judge in JUDGES} if full and completed and all("per_judge_percentage" in e for e in completed) else None
+        for judge in judges} if full and completed and all("per_judge_percentage" in e for e in completed) else None
     # Judge-free MC baseline: exact-match MC points over the exams that have MC items, and how often
     # each judge awards exactly the exact-match points. Exams graded before this existed are skipped.
     with_mc = [e for e in completed if e.get("mc_exact_match")]
@@ -111,7 +113,7 @@ def update_score(summary: dict) -> None:
         "per_judge": {judge: {
             "mc_awarded_points": sum(e["mc_exact_match"]["per_judge"][judge]["mc_awarded_points"] for e in with_mc),
             "item_agreement_rate": sum(e["mc_exact_match"]["per_judge"][judge]["agreeing_items"] for e in with_mc) / items}
-            for judge in JUDGES} if items else {}}
+            for judge in judges} if items else {}}
     summary["benchmark_score_mc_exact_percent"] = float(
         sum(Decimal(str(e["percentage_mc_exact"])) for e in completed) / len(completed)) \
         if full and completed and all("percentage_mc_exact" in e for e in completed) else None
@@ -145,7 +147,7 @@ def strict_percentage(report: dict, fallback_ids: list[str], maximum: Decimal) -
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), root: Path = ROOT,
               dry_run: bool = False, resume: Path | None = None, grading_settings: dict | None = None,
               answering: str = "per_problem", answer_workers: int = 4, input_mode: str = "pages",
-              effort_fallback: bool = True, exam_workers: int = 1) -> dict:
+              effort_fallback: bool = True, exam_workers: int = 1, run_set: str | None = None) -> dict:
     if answering not in ANSWERING or answer_workers < 1 or input_mode not in per_problem.INPUT_MODES:
         raise ValueError("Invalid answering mode, input mode or worker count")
     if answering == "whole_exam" and input_mode != "pages":
@@ -163,6 +165,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
     fingerprint = {"mode": "scored_multimodal_batch_v6_three_judges", "answering": answering, "model": model,
                    **({"input": input_mode} if input_mode != "pages" else {}),  # page batches keep their v5 fingerprint
                    "recovery_policy": RECOVERY_POLICY if whole else per_problem.POLICY,
+                   **({"excluded_pages": per_problem.POLICY["excluded_pages"]} if whole else {}),  # in POLICY otherwise
                    **({} if whole else {"fallback_settings": (lambda s: s and s.record(model))(
                        lower_effort(model, settings) if effort_fallback else None)}),
                    "settings": settings.record(model), "manifest_ids": ids,
@@ -184,7 +187,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
             summary["fingerprint"] = fingerprint
         out = resume
     else:
-        out = model_root(root, model, input_mode) / "batches" / common.run_id()
+        out = model_root(root, model, input_mode, run_set) / "batches" / common.run_id()
         summary = {"batch_id": out.name, "status": "running", "model": model, "fingerprint": fingerprint,
                    "exams": [{"exam_id": value, "status": "pending", "attempts": []} for value in ids]}
     update_score(summary)
@@ -232,7 +235,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                     raise ValueError("Saved answer hash/status mismatch")
                 print("  Reusing validated answers", flush=True)
             elif not whole:
-                run_dir = Path(entry.get("answer_dir") or exam_runs(root, model, value, input_mode) / common.run_id())
+                run_dir = Path(entry.get("answer_dir") or exam_runs(root, model, value, input_mode, run_set) / common.run_id())
                 entry.update(answer_dir=str(run_dir.resolve()), status="answering")
                 publish(position, entry)
                 references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
@@ -254,9 +257,9 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                     entry['status'] = 'answering'
                     publish(position, entry)
                 result = run_with_recovery(
-                    lambda attempt, prompt: run_pngs(folder, exam_pages(folder), attempt,
+                    lambda attempt, prompt: run_pngs(folder, per_problem.model_pages(value, exam_pages(folder)), attempt,
                                                      model=model, settings=settings, prompt=prompt),
-                    lambda: exam_runs(root, model, value) / common.run_id(),
+                    lambda: exam_runs(root, model, value, run_set=run_set) / common.run_id(),
                     references=json.loads(Path(snapshot['solution_path']).read_text(encoding='utf-8'))['answers'],
                     record_attempt=record_attempt,
                     read_json=lambda path: json.loads(path.read_text(encoding='utf-8')),
@@ -275,7 +278,8 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), ro
                 publish(position, entry)
                 report = grade_exam(result, Path(snapshot["solution_path"]), grading_dir, **judge)
             awarded, maximum = number(report["total_awarded_points"]), number(report["total_max_points"])
-            if report.get("scope") != "full_exam" or maximum != number(snapshot["max_points"]) or awarded > maximum:
+            if report.get("scope") != "full_exam" or not same_points(maximum, number(snapshot["max_points"])) \
+                    or awarded > maximum + POINTS_TOLERANCE:
                 raise ValueError("Evaluation must cover the entire exam with valid points")
             if preflight(root, [value], answering, input_mode)[0] != snapshot:
                 raise ValueError("Prepared solutions changed during grading")
@@ -350,6 +354,9 @@ def main() -> int:
     parser.add_argument("--answer-workers", type=int, default=4, help="Problems answered in parallel (default 4)")
     parser.add_argument("--exam-workers", type=int, default=1,
                         help="Exams processed at the same time (default 1); does not change scores")
+    parser.add_argument("--output-set", metavar="NAME",
+                        help="Write runs and the batch summary under data/benchmark_sets/NAME/ (same layout) instead of "
+                             "data/mulidmodal_hanress_benchmark/, e.g. validation_set_v1")
     parser.add_argument("--no-effort-fallback", action="store_true",
                         help="Do not retry a problem at reasoning effort low after a time or token limit")
     parser.add_argument("--input", choices=["pages", "text"], default="pages",
@@ -379,7 +386,7 @@ def main() -> int:
                        answering="whole_exam" if args.whole_exam_answers else "per_problem",
                        answer_workers=args.answer_workers, input_mode=args.input,
                        effort_fallback=not args.no_effort_fallback,
-                       exam_workers=args.exam_workers,
+                       exam_workers=args.exam_workers, run_set=args.output_set,
                        grading_settings={"glm_reasoning_effort": args.judge_reasoning_effort,
                                          "deepseek_reasoning_effort": args.judge_deepseek_reasoning_effort,
                                          "gpt_oss_reasoning_effort": args.judge_gpt_oss_reasoning_effort,
