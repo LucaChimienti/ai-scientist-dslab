@@ -294,9 +294,8 @@ def timing_summary(records: list[dict]) -> dict:
             "total_seconds_sum": round(sum(r.get("total_seconds") or 0 for r in records), 2)}
 
 
-def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: str, settings: Settings,
-                workers: int = 4, mode: str = "pages", effort_fallback: bool = True) -> Path:
-    """Answer every problem (`workers` at a time) and merge into run_dir/answers.json."""
+def exam_problems(folder: Path, references: list[dict], mode: str = "pages") -> tuple[dict, list[str]]:
+    """The exam's page map with the pages each problem request shows, and the problems' folder names."""
     if mode not in INPUT_MODES:
         raise ValueError(f"Unknown input mode: {mode}")
     page_map = load_map(folder, references, mode)
@@ -311,6 +310,13 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
     names = [re.sub(r"[^\w.-]+", "_", p["problem_id"]) for p in page_map["problems"]]
     if len(set(names)) != len(names):
         raise ValueError("Problem IDs collide as folder names")
+    return page_map, names
+
+
+def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: str, settings: Settings,
+                workers: int = 4, mode: str = "pages", effort_fallback: bool = True) -> Path:
+    """Answer every problem (`workers` at a time) and merge into run_dir/answers.json."""
+    page_map, names = exam_problems(folder, references, mode)
     settings.request_options(model)
     run_dir.mkdir(parents=True, exist_ok=True)
     started, clock = datetime.now(timezone.utc).isoformat(), time.monotonic()
