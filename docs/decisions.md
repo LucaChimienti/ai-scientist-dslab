@@ -328,6 +328,57 @@ Format: date — decision / question — status.
     Kimi batch (started 17:59:19 before its 18:00 cut-off) and began a duplicate Kimi batch on the retry round;
     stopped after ~20 s, its output moved to `data/results/text_v2_kimi/stray_20261128T0804/`. Logs:
     `data/results/text_v2_kimi/`.
+  - 2026-11-28 (Luca): *meta-harness experiment (harness lift for weak models)*. An outer loop in which a
+    proposer model writes harness code, reads every earlier candidate's code, scores and traces, and proposes
+    the next (Meta-Harness, Lee et al. 2026). Targets Apertus 1.5 70B and Mistral Small 3.2 24B; Gemma 4 31B
+    left out to test transfer. The text-only v2 batches above are the baselines.
+    - *Exams (frozen)*: the 60 prepared v1 exams not in v2, minus the 25 with a suspect MC answer key
+      (recomputed 2026-11-28 with the rule of 2026-11-14: the three strong v1 text models give the same
+      non-official option set on at least one MC item; same 25 as then, all among these 60) = 35 clean exams,
+      split by course with `random.Random(20261128)` (shuffle each course's sorted list; quotas Allgemeine
+      Mechanik 2, Elektrodynamik 2, Mathematische Methoden I 1, Physik I 3, Physik II 2 per set). No overlap
+      with Joan's validation set v1 (judge study).
+      - **Search** (`data/prepared_solutions/meta_search_v1.txt`, 10 exams, 64 problems; the proposer sees
+        everything about these): AllgemeineMechanik/atftgu2h, AllgemeineMechanik/tkf75xll,
+        Elektrodynamik/o8mvumj6, Elektrodynamik/z3y3vanm, MathematischeMethodenderPhysikI/28dvbgqg,
+        PhysikI/f93frali, PhysikI/hr380flv, PhysikI/o7svmswq, PhysikII/ke2o3i29, PhysikII/uzmja5q9.
+      - **Selection** (`meta_select_v1.txt`, 10 exams, 80 problems; never shown to the proposer, only picks
+        the final harness among the best candidates): AllgemeineMechanik/5czqjrjh, AllgemeineMechanik/e47nrdfm,
+        Elektrodynamik/a1v2klok, Elektrodynamik/uku7baes, MathematischeMethodenderPhysikI/r2v80j3m,
+        PhysikI/9sjxi1ia, PhysikI/aqqakj2h, PhysikI/ijj7tcin, PhysikII/hknuzuxx, PhysikII/j25g7ff3.
+      - **Reserve** (unused): AllgemeineMechanik/hc9cicsm, PhysikI/270oqe62, 5d1w2u01, ahu2svpz, dvioqz7s,
+        fn7t6fgf, h4lpa6m5, lyoy9ca8, v4l9x8nd, wh315ihp, wluzqrv5, PhysikII/2uzq4bhp, r00wzgab,
+        PhysikIII/bzidfxle, x7zpn2rc.
+      - **Test**: v2 (40 exams, text mode), run once at the end. Apertus v1 averages ~25 % on each of the three
+        sets. Limitation: search and selection are German BSc exams, v2 also has MSc and English exams.
+        PhysikI/f93frali has a low strong-model score (60 %); kept, since the draw is not edited afterwards.
+      - The 20 exams are re-prepared with the current adapter (page map m5, which text mode needs); their
+        `answers.json` must stay identical so the DeepSeek/GLM rubrics stay valid.
+    - *Harness interface*: one Python file with `solve(problem, model, tools) -> answers`. `problem` = what
+      text mode shows today (context, part ids/types/points, figure descriptions; never solution or rubric).
+      Output = the per-problem answer schema, checked by the existing validator; a crash, invalid output or a
+      used-up budget scores 0. `model` calls only the target model (prompt and temperature 0-1 are the
+      harness's choice) with a budget per problem of 8 calls, 200k tokens and 15 min; rate-limit retries as
+      in `per_problem.py`; every call is logged. `tools.python(code)` runs model-written code in a separate
+      process (no keys in its environment, temp folder, 30 s; numpy/sympy/scipy): a guard rail, not a
+      security boundary. A static check (AST) runs before any candidate: imports only from an allowlist,
+      no file/OS/network access, no exec/eval/__import__ or `_private` attributes, and no 8-word n-gram
+      from any of our exams' questions or solutions.
+    - *Scoring in the loop*: DeepSeek V4.1 Flash + GLM 5.3 only (their rubrics exist for these exams), so
+      the proposer is never graded by itself; Kimi joins as third judge on the v2 test as an independent
+      check. Objective = mean over Apertus and Mistral of the search score (mean of both judges); ties go to
+      the cheaper harness. Also recorded: MC exact match, unanswered parts, calls and tokens per problem.
+    - *Seeds*: baseline (today's prompt, one call), majority vote (5 samples), solve -> critique -> revise,
+      plan-then-solve, sympy tool. Their search results are reported on their own (hand-built harness lift).
+    - *Proposer*: Kimi K3.1 Pro, effort high (one retry at low on a time limit), as an agent with workspace
+      tools (list, read, grep, write a candidate, 2-problem smoke test reporting validity only), ~40 steps and
+      1-2 candidates per iteration. It sees code, scores, traces and the judges' item-level feedback of the
+      search set; nothing of selection, reserve or v2. Workspace `data/meta_harness/<run_id>/` (git-ignored).
+      Only open models on the Swiss AI endpoint see traces or feedback; Claude Code sees scores and IDs only.
+    - *Stop and test*: 20 iterations or Dec 8 18:00. The top 3 candidates plus the best seed run on the
+      selection set; the best is frozen (hash recorded here). Then once on v2 for Apertus, Mistral and Gemma
+      (meta harness and best seed), graded by DeepSeek, GLM 5.3 and Kimi; report lift per model and judge,
+      MC exact lift, unanswered parts, cost multiplier, Gemma transfer.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
