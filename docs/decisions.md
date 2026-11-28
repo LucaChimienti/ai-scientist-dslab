@@ -296,6 +296,38 @@ Format: date — decision / question — status.
     many). Settings: temperature 0, deployment default thinking, same for derivation and grading. Kimi
     rubrics for the 40 v2 exams derived 2026-11-22; v2 batches graded with gpt-oss are not resumable (judge
     fingerprint changed) and are not comparable with Kimi-judged scores.
+  - 2026-11-28 (Luca): *v2 text results with the Kimi judge; Kimi K3.1 Pro added as answer model*. The 7 text
+    batches of 2026-11-18..21 were graded again without answering anew (`regrade_batch.py`: a new batch reuses the
+    old batch's answers; it refuses unless only the judges, the rubric snapshots and the page-image part of the
+    answering policy differ). DeepSeek and GLM 5.3 reused their saved per-problem grades (identical requests;
+    their columns equal the old ones exactly), only Kimi graded. Kimi answered all 40 exams in text mode at
+    reasoning effort high (one retry at low on a time limit): 303/303 problems answered, 2 at fallback, median
+    94 s per problem. Mean of 3 judges, 40/40 exams each (batches `20261127T1757*`, Kimi `20261127T175919`):
+
+    | Model | Mean | DeepSeek | GLM 5.3 | Kimi | Strict | Unans. | Fallback | Disagree | Old mean (gpt-oss) |
+    |---|---|---|---|---|---|---|---|---|---|
+    | Kimi K3.1 Pro | 92.19 | 92.81 | 91.63 | 92.12 | 91.76 | 0 | 2 | 1 | – |
+    | Qwen 3.8 27B | 89.07 | 90.08 | 88.41 | 88.72 | 80.83 | 1 | 26 | 1 | 86.10 |
+    | GLM 5.3 Flash | 88.86 | 89.87 | 88.86 | 87.84 | 87.83 | 0 | 5 | 1 | 85.58 |
+    | DeepSeek V4.1 Flash | 86.89 | 88.56 | 84.99 | 87.11 | 76.44 | 6 | 33 | 2 | 82.84 |
+    | Gemma 4 31B | 79.40 | 81.39 | 78.13 | 78.67 | 79.40 | 8 | 0 | 4 | 76.42 |
+    | Mistral Small 3.2 24B | 49.13 | 52.18 | 48.20 | 47.00 | 49.13 | 0 | 0 | 6 | 48.41 |
+    | Apertus 1.5 70B thinking | 27.62 | 29.16 | 27.79 | 25.90 | 27.62 | 7 | 0 | 2 | 27.60 |
+    | Apertus 1.5 70B | 26.59 | 28.51 | 26.20 | 25.06 | 26.59 | 7 | 0 | 2 | 26.59 |
+
+    Unans./Fallback count problems (of 303); Disagree = exams whose judges differ by > 10 points (was 6-25 per
+    model with gpt-oss). MC exact equals the mean for every model (judges agree with exact match on all MC items).
+    Without the own-family judge: Kimi 92.22 (DeepSeek+GLM), DeepSeek Flash 86.05 (GLM+Kimi), GLM Flash 88.86
+    (DeepSeek+Kimi); no self-preference visible. Kimi as third judge sits between DeepSeek and GLM, so the means
+    rise by 3-4 points for the strong models against gpt-oss and barely move for the weak ones.
+    **Apertus thinking: thinking not active** (as feared on 2026-11-18): reasoning was empty for 302 of 303 problems
+    and token counts match plain Apertus, so it is a second sample of plain Apertus (+1.0 points, within noise);
+    a real comparison needs thinking enabled in the request.
+    Run notes: Kimi rate limits (HTTP 429, shared across models on our key) slowed everything (~14 h); one GLM
+    HTTP error failed one Kimi exam, re-graded from saved answers. The sweep script's batch cut-off missed the
+    Kimi batch (started 17:59:19 before its 18:00 cut-off) and began a duplicate Kimi batch on the retry round;
+    stopped after ~20 s, its output moved to `data/results/text_v2_kimi/stray_20261128T0804/`. Logs:
+    `data/results/text_v2_kimi/`.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point

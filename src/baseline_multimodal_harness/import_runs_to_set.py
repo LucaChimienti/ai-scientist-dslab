@@ -20,6 +20,7 @@ import argparse
 import copy
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -39,7 +40,7 @@ def rewrite(value, old: str, new: str):
         return {k: rewrite(v, old, new) for k, v in value.items()}
     if isinstance(value, list):
         return [rewrite(v, old, new) for v in value]
-    if isinstance(value, str) and (value == old or value.startswith(old + "/")):
+    if isinstance(value, str) and (value == old or value.startswith((old + "/", old + os.sep))):  # os.sep: Windows
         return new + value[len(old):]
     return value
 
