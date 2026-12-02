@@ -245,6 +245,8 @@ class LoopTests(FakeExam):
         rows = json.loads((ws.path / "index.json").read_text(encoding="utf-8"))
         self.assertEqual([r["id"][4:] for r in rows], list(loop.SEEDS))
         self.assertTrue(all(r["objective"] == 50.0 for r in rows))
+        loop.init(ws, exam_workers=1, workers=1)  # a rerun adds no seed twice
+        self.assertEqual(len(ws.candidate_ids()), len(loop.SEEDS))
         code = (Path(runner.__file__).with_name("seeds") / "baseline.py").read_text(encoding="utf-8")
         script = [
             [("read_file", {"path": "index.json"}), ("read_file", {"path": "../../secret.txt"})],
@@ -273,6 +275,41 @@ class LoopTests(FakeExam):
         self.assertEqual(problems[runner.model_slug(MODEL)][f"{self.exam}#1"]["max_points"], 3)
         self.assertIn("baseline variant", (ws.path / "notes.md").read_text(encoding="utf-8"))
         loop.loop(ws, 1, loop.datetime(2100, 1, 1, tzinfo=loop.timezone.utc), chat=chat)  # iteration 1 done: no-op
+
+    def test_settle_waits_out_a_judge_outage(self):
+        from meta_harness import loop
+        outage = [RuntimeError("judge down")] * 3  # first evaluation + 2 retries fail (one exam per run)
+
+        def flaky_grade(*args):
+            if outage:
+                raise outage.pop()
+            return self.fake_grade(*args)
+        ws = loop.Workspace(self.root / "ws", [self.exam], root=self.root, backend=stub([]),
+                            grade_fn=flaky_grade, use_index=False)
+        code = (Path(runner.__file__).with_name("seeds") / "baseline.py").read_text(encoding="utf-8")
+        folder = ws.new_candidate("one", code, "x", "test")
+        slept = []
+        loop.settle(ws, loop.datetime(2100, 1, 1, tzinfo=loop.timezone.utc), sleep=slept.append,
+                    exam_workers=1, workers=1)
+        self.assertEqual(json.loads((folder / "candidate.json").read_text(encoding="utf-8"))["status"], "evaluated")
+        self.assertTrue(slept and all(s == loop.SETTLE_WAIT for s in slept))
+
+    def test_settle_waits_at_most_settle_max_per_candidate_over_the_run(self):
+        from meta_harness import loop
+
+        def broken_grade(*args):
+            raise ValueError("invalid grades")
+        ws = loop.Workspace(self.root / "ws", [self.exam], root=self.root, backend=stub([]),
+                            grade_fn=broken_grade, use_index=False)
+        code = (Path(runner.__file__).with_name("seeds") / "baseline.py").read_text(encoding="utf-8")
+        folder = ws.new_candidate("one", code, "x", "test")
+        slept = []
+        far = loop.datetime(2100, 1, 1, tzinfo=loop.timezone.utc)
+        loop.settle(ws, far, sleep=slept.append, exam_workers=1, workers=1)
+        self.assertEqual(sum(slept), loop.SETTLE_MAX)
+        loop.settle(ws, far, sleep=slept.append, exam_workers=1, workers=1)  # next iteration: retried, no waiting
+        self.assertEqual(sum(slept), loop.SETTLE_MAX)
+        self.assertEqual(json.loads((folder / "candidate.json").read_text(encoding="utf-8"))["status"], "incomplete")
 
 
 if __name__ == "__main__":

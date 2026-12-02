@@ -170,12 +170,14 @@ class Workspace:
         return sorted(p.name for p in self.candidates.iterdir() if p.is_dir()) if self.candidates.exists() else []
 
     def new_candidate(self, name: str, code: str, rationale: str, origin: str) -> Path:
-        name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")[:40] or "candidate"
+        name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")
+        name = re.sub(r"^\d+_", "", name)[:40] or "candidate"  # the proposer sometimes adds its own number
         number = len(self.candidate_ids())
         folder = self.candidates / f"{number:03d}_{name}"
         folder.mkdir(parents=True)
-        (folder / "harness.py").write_text(code, encoding="utf-8")
-        (folder / "rationale.md").write_text(rationale.strip() + "\n", encoding="utf-8")
+        # newline="\n": no CRLF translation on Windows, so the copy hashes like its source
+        (folder / "harness.py").write_text(code, encoding="utf-8", newline="\n")
+        (folder / "rationale.md").write_text(rationale.strip() + "\n", encoding="utf-8", newline="\n")
         save_json(folder / "candidate.json", {"id": folder.name, "origin": origin, "created_utc": utc(),
                                               "harness_sha256": runner.sha256(folder / "harness.py"), "status": "new"})
         return folder
@@ -420,11 +422,11 @@ def init(ws: Workspace, **options) -> None:
     (ws.path / "README.md").write_text(TASK, encoding="utf-8")
     (ws.path / "notes.md").touch()
     seeds = Path(__file__).with_name("seeds")
-    existing = {json.loads((ws.candidates / c / "candidate.json").read_text(encoding="utf-8"))["harness_sha256"]
-                for c in ws.candidate_ids()}
+    # compare source text (universal newlines), so a rerun never adds a seed twice
+    existing = {(ws.candidates / c / "harness.py").read_text(encoding="utf-8") for c in ws.candidate_ids()}
     for name in SEEDS:
-        if runner.sha256(seeds / f"{name}.py") not in existing:
-            source = (seeds / f"{name}.py").read_text(encoding="utf-8")
+        source = (seeds / f"{name}.py").read_text(encoding="utf-8")
+        if source not in existing:
             ws.new_candidate(name, source, source.split('"""')[1].strip().replace("\n", " "), "seed")
     refresh_index(ws)
     for cid in ws.candidate_ids():
@@ -435,16 +437,43 @@ def init(ws: Workspace, **options) -> None:
             print(f"{utc()} {cid}: {meta['status']}", flush=True)
 
 
-def loop(ws: Workspace, iterations: int, deadline: datetime, *, chat=None, **options) -> None:
+SETTLE_WAIT = 1800       # seconds between retries of incomplete candidates (judge outage)
+SETTLE_MAX = 8 * 3600    # per candidate over the whole run; then propose without it
+WAITED_FILE = "settle_waited_seconds.txt"
+
+
+def settle(ws: Workspace, deadline: datetime, *, sleep=time.sleep, **options) -> None:
+    """Finish unevaluated candidates; while a judge outage leaves some incomplete, retry every SETTLE_WAIT
+    (saved answers and grades are reused), so the proposer sees complete scores. The waiting time is kept per
+    candidate on disk, so a candidate that never completes (e.g. a judge that keeps returning invalid grades)
+    delays the run by at most SETTLE_MAX in total, not once per iteration; it is still retried once per iteration."""
+    def unfinished(states):
+        return [cid for cid in ws.candidate_ids()
+                if json.loads((ws.candidates / cid / "candidate.json").read_text(encoding="utf-8"))["status"] in states]
+
+    def waited(cid) -> int:
+        f = ws.candidates / cid / WAITED_FILE
+        return int(f.read_text(encoding="utf-8").strip() or 0) if f.exists() else 0
+
+    for cid in unfinished({"new", "evaluating", "incomplete"}):
+        evaluate(ws, ws.candidates / cid, **options)
+    while (left := [c for c in unfinished({"incomplete"}) if waited(c) < SETTLE_MAX]) \
+            and datetime.now(timezone.utc) < deadline:
+        print(f"{utc()} waiting for judges: {len(left)} incomplete ({', '.join(left)}); retry in {SETTLE_WAIT} s",
+              flush=True)
+        sleep(SETTLE_WAIT)
+        for cid in left:
+            (ws.candidates / cid / WAITED_FILE).write_text(str(waited(cid) + SETTLE_WAIT), encoding="utf-8")
+            print(f"{utc()} {cid}: {evaluate(ws, ws.candidates / cid, **options)['status']}", flush=True)
+
+
+def loop(ws: Workspace, iterations: int, deadline: datetime, *, chat=None, sleep=time.sleep, **options) -> None:
     done = len(list((ws.path / "proposer").glob("iter_*/result.json"))) if (ws.path / "proposer").exists() else 0
     for iteration in range(done + 1, iterations + 1):
         if datetime.now(timezone.utc) >= deadline:
             print(f"{utc()} deadline reached", flush=True)
             break
-        for cid in ws.candidate_ids():  # finish candidates of an interrupted iteration first
-            folder = ws.candidates / cid
-            if json.loads((folder / "candidate.json").read_text(encoding="utf-8"))["status"] in {"new", "evaluating", "incomplete"}:
-                evaluate(ws, folder, **options)
+        settle(ws, deadline, sleep=sleep, **options)  # finish candidates of an interrupted iteration first
         print(f"{utc()} iteration {iteration}: proposer", flush=True)
         written = Proposer(ws, iteration, chat=chat).run()
         for folder in written:

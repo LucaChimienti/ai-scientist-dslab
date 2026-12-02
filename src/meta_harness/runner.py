@@ -41,7 +41,7 @@ from baseline_multimodal_harness import per_problem
 from baseline_multimodal_harness.baseline_png_harness import validate_answers
 from baseline_multimodal_harness.batch_common import save_json as write_json  # atomic, creates folders
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import judge_settings
-from baseline_multimodal_harness.models import DEEPSEEK, GLM53, Settings, require_known
+from baseline_multimodal_harness.models import DEEPSEEK, GLM53, RUBRIC_MODELS, Settings, require_known
 from baseline_multimodal_harness.output_paths import model_slug
 from meta_harness import static_check
 from meta_harness.interface import BUDGET, BudgetExceeded, Model, ModelCallError, Tools, accept, problem_view
@@ -263,8 +263,10 @@ def main() -> int:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--workers", type=int, default=4, help="Problems answered at a time per exam")
     p.add_argument("--exam-workers", type=int, default=2, help="Exams at a time")
+    p.add_argument("--judges", nargs="+", default=list(JUDGES), choices=list(RUBRIC_MODELS),
+                   help="Default DeepSeek + GLM 5.3 (search/selection); add Kimi for the v2 test")
     args = p.parse_args()
-    summary = run(args.harness, args.model, common.read_manifest(args.exams), args.out,
+    summary = run(args.harness, args.model, common.read_manifest(args.exams), args.out, judges=tuple(args.judges),
                   workers=args.workers, exam_workers=args.exam_workers)
     print(json.dumps({k: summary[k] for k in ("score_percent", "per_judge_percent", "mc_exact_percent",
                                               "scored_exams", "exams", "failed_problems", "unanswered_parts",

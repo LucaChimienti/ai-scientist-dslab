@@ -379,6 +379,32 @@ Format: date — decision / question — status.
       selection set; the best is frozen (hash recorded here). Then once on v2 for Apertus, Mistral and Gemma
       (meta harness and best seed), graded by DeepSeek, GLM 5.3 and Kimi; report lift per model and judge,
       MC exact lift, unanswered parts, cost multiplier, Gemma transfer.
+  - 2026-12-02 (Luca): *meta-harness search stopped after 13 iterations; selection; winner frozen*.
+    - *Search* (`data/meta_harness/search_v1/`): 30 candidates (5 seeds + 25 from Kimi in 13 iterations).
+      Luca stopped the loop after iteration 13 (2026-12-01): no gain over the best candidate since iteration 8,
+      places 2-8 within ~1 point. Best on search: 019_literal_plan_audit 48.26 (baseline 37.52). Cheap
+      harnesses (~2 calls/problem) won; voting, self-check and sympy seeds scored below the baseline.
+      Loop fix during the run: waiting for judges (GLM 5.3 outage) is capped at 8 h per candidate over the run.
+    - *Selection* (10 exams, `meta_select_v1.txt`; DeepSeek + GLM 5.3; one run per model at a time, as
+      four parallel runs hit judge rate limits). Objective = mean of Apertus and Mistral:
+
+      | harness | objective | lift | Apertus | Mistral | calls/problem | failed problems |
+      |---|---|---|---|---|---|---|
+      | 007_007_plan_tagged | **48.80** | +10.61 | 39.29 | 58.30 | 2.0 / 2.2 | 0 |
+      | 027_final_mc_label | 46.19 | +8.00 | 36.00 | 56.37 | 2.2 / 2.0 | 0 |
+      | 019_literal_plan_audit | 45.82 | +7.63 | 33.64 | 58.00 | 2.2 / 2.0 | 0 |
+      | 003_plan_solve (best seed) | 41.55 | +3.36 | 34.15 | 48.94 | 2.1 / 2.0 | 0 / 3 |
+      | 000_baseline | 38.19 | 0 | 27.85 | 48.53 | 1.1 / 1.0 | 0 / 2 |
+
+      Failed problems are ValueErrors inside the seed harnesses (same problems fail on the search set); they
+      score 0. Search rank 1 (019) fell to 3rd; the top three are within 3 points.
+    - *Frozen* in `data/meta_harness/frozen/` (`SHA256SUMS`, checked by the test launcher before each run):
+      007_007_plan_tagged `44df21c0a05c66acf50573963c2413251f0394087ac27f11fb11c76553c62c69`,
+      003_plan_solve `bd176c501fdf97df805755c772fd1bf558fcaf77568cba28118d7077daf48e94`,
+      000_baseline `6b6e78a705dd8a58d1132f348d742210f18a3cd92394b44c8bf91760488781ff`.
+    - *Test* started 2026-12-02 on v2 (40 exams, text): 007, 003 and, as a same-pipeline reference beside the
+      existing v2 text batches, 000_baseline; Apertus, Mistral, Gemma 4 31B; judges DeepSeek, GLM 5.3, Kimi.
+      Output `data/meta_harness/test_v2/`, log `test_v2.log`.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point
