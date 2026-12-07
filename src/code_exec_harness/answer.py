@@ -93,6 +93,7 @@ with one ```python code block and nothing else; you will get its printed output 
 runs for this problem. Preloaded: sp (SymPy), math, Fraction; u (units: u.m, u.s, u.kg, u.N, u.J, u.eV,
 u.cm, u.nm, u.K, u.V, u.T ...); const (constants with units: const.g, c, h, hbar, e, m_e, m_p, k_B, N_A, R,
 eps0, mu0, G, sigma_SB); to_unit(q, unit) -> float; dims(q) -> dimension; num(x, digits); nsolve.
+numpy and scipy are not installed: use SymPy and math.
 Example: print(to_unit(sp.sqrt(2*const.g*2*u.m), u.m/u.s)). Use print() to see results.
 Code is optional: use it only where a calculation helps. When you are done, reply with the JSON
 answers only (no code block), as specified above; the answers must be complete on their own, since the
@@ -332,7 +333,9 @@ def code_exec_record(code_rounds: int, exec_timeout: float, backend: str = "auto
         return {"enabled": False}
     return {"enabled": True, "rounds": code_rounds, "exec_timeout": exec_timeout,
             "backend": sandbox.choose_backend(backend), "helpers_sha256": sandbox.helpers_sha256(),
-            "code_note_sha256": common.object_hash(CODE_NOTE)}
+            "code_note_sha256": common.object_hash(CODE_NOTE),
+            # v2 (2026-12-07): no-numpy line in CODE_NOTE; control characters in strings tolerated (converse.parse_answers)
+            "harness_version": 2, "json_control_characters": "tolerated"}
 
 
 def timing_summary(records: list[dict]) -> dict:

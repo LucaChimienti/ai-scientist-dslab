@@ -156,6 +156,24 @@ class ConversationTests(unittest.TestCase):
             self.run_converse([json.dumps(bad)], rounds=2)
 
 
+    def test_raw_line_break_in_an_answer_is_tolerated_in_code_mode_only(self):
+        raw = json.dumps(ANSWERS).replace("v = 6.26 m/s", "v = \\\\sqrt{2gh}\nv = 6.26 m/s")
+        self.assertIn("\n", raw)
+        _, result = self.run_converse([raw], rounds=2)
+        self.assertIn("\n", json.loads(result.read_text())["answers"][0]["answer"])
+        prov = json.loads(result.with_name("provenance.json").read_text())
+        self.assertTrue(prov["json_repair"]["control_characters_allowed"])
+        with self.assertRaises(json.JSONDecodeError):
+            self.run_converse([raw], rounds=0, name="off")
+
+    def test_tolerant_parse_does_not_accept_broken_json(self):
+        with self.assertRaises(json.JSONDecodeError):
+            converse.parse_answers('{"answers": [{"question_id": "1a"\n', tolerant=True)
+        value, repair = converse.parse_answers('{"a": "\\alpha\nx"}', tolerant=True)
+        self.assertEqual(value["a"], "\\alpha\nx")
+        self.assertEqual(repair, {"invalid_escape_repairs": 1, "control_characters_allowed": True})
+
+
 class PromptTests(unittest.TestCase):
     def test_off_prompt_is_the_baseline_prompt(self):
         for mode in ("pages",):

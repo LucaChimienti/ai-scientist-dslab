@@ -18,6 +18,23 @@ which the unchanged benchmark grader scores.
   - Format retries, the low-effort fallback and the rate-limit waits are the baseline's. They apply to the
     whole conversation.
 
+## Version 2 (2026-12-07)
+Version 2 adds two changes to `--code-exec on`. Off is unchanged.
+
+- **numpy line:** the prompt says numpy and scipy are not installed. In version 1, GLM spent one code run on
+  `import numpy`.
+- **JSON fallback:** a final reply that fails only because of a raw line break or tab inside a JSON string is
+  parsed again with `json.loads(strict=False)`.
+  - This relaxes only that one rule. Broken structure and the schema checks still fail.
+  - Every use is recorded as `json_repair.control_characters_allowed` in the attempt's `provenance.json`.
+  - Why it is needed: code-off requests the JSON response format, which rules this error out; code-on can't,
+    because the model must be able to send code. In version 1, GLM lost 4 attempts to this error.
+
+The run fingerprint records `harness_version: 2`, so a version-1 batch cannot be resumed with version 2.
+
+Version-1 batches, stopped after their first two graded exams, are kept for reference:
+`code_on_r4/<model>/batches/20261207T1359*` for GLM, Qwen and DeepSeek.
+
 ## Model-written code with preloaded helpers
 The model writes free Python. `helpers.py` preloads these names into every run, and the prompt lists them:
 

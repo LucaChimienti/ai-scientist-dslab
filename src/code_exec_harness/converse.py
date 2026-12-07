@@ -63,6 +63,29 @@ def use_json_response_format(model: str, settings: Settings) -> bool:
         settings.thinking == "on" or (settings.thinking == "auto" and model.endswith("-thinking"))))
 
 
+def parse_answers(text: str, tolerant: bool) -> tuple[dict, dict]:
+    """The baseline parse (recovery.parse_json_response). With tolerant=True (code mode only), a reply that fails
+    on a raw control character inside a string (a literal line break in an answer) is parsed once more with
+    json.loads(strict=False), which relaxes only that rule; the same invalid-escape repair applies. Code mode
+    cannot request the JSON response format that rules this error out in code-off mode. Recorded in the
+    repair record as control_characters_allowed."""
+    try:
+        value, repair = parse_json_response(text)
+        return value, {**repair, "control_characters_allowed": False}
+    except json.JSONDecodeError as exc:
+        if not tolerant or not exc.msg.startswith("Invalid control character"):
+            raise
+    fixed, repairs = text, 0
+    while True:
+        try:
+            return json.loads(fixed, strict=False), {"invalid_escape_repairs": repairs, "control_characters_allowed": True}
+        except json.JSONDecodeError as exc:
+            if exc.msg != "Invalid \\escape" or repairs >= 10000 or fixed[exc.pos:exc.pos + 1] != "\\":
+                raise
+            fixed = fixed[:exc.pos] + "\\" + fixed[exc.pos:]
+            repairs += 1
+
+
 def extract_code(text: str) -> str | None:
     match = CODE_BLOCK.search(text)
     return match.group(1).strip() if match else None
@@ -177,7 +200,7 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
             parsed = None
             if code is not None:
                 try:  # a reply may quote code and still be the final JSON
-                    parsed, repair = parse_json_response(answer_text)
+                    parsed, repair = parse_answers(answer_text, tolerant=True)
                 except Exception:
                     parsed = None
             if code is not None and parsed is None:
@@ -199,7 +222,7 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
                 messages.append({"role": "user", "content": FINAL_TURN})
                 continue
             # Final reply: parse and check exactly as the baseline.
-            answers, repair = parse_json_response(answer_text) if parsed is None else (parsed, repair)
+            answers, repair = parse_answers(answer_text, tolerant=code_rounds > 0) if parsed is None else (parsed, repair)
             for name in ("response.txt", "reasoning.txt"):  # top-level copies of the final turn
                 (out / name).write_text((turn_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
             metadata["json_repair"] = repair
