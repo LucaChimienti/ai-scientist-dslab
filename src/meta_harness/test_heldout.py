@@ -4,7 +4,7 @@
 
 Never part of the search loop: run it once at the end of the search, for c000 and the best common
 harness (one harness for all models). Default models: the search targets plus the held-out models,
-listed in HELDOUT_MODELS, which are never used in the search (none chosen yet). Strong models are
+listed in HELDOUT_MODELS (Gemma 4 31B), which are never used in the search. Strong models are
 deliberately not tested (user, 2026-11-28). Each model is compared with c000 on the same 40 exams. A candidate must be scored on the whole search set for every search target. Output (beside the
 baseline batches, which stay untouched):
   data/benchmark_sets/benchmark_v2_meta_harness/<candidate>/<model>/...   (same layout as runs/)
@@ -30,7 +30,9 @@ from meta_harness import api, lint, runner
 
 HELDOUT = ROOT / "data/prepared_solutions/benchmark_v2.txt"
 OUT = ROOT / "data/benchmark_sets/benchmark_v2_meta_harness"
-HELDOUT_MODELS = ()  # never part of the search; weak models only. To be chosen by the user (2026-11-28)
+# Never part of the search; weak models only (user, 2026-12-05). Gemma 4 31B: 66.7 % with the baseline on
+# v2 pages (strict 48.3 %, 26/303 unanswered), thinking on, CSCS ~300 s cut-off -> api.THINKING_FALLBACK.
+HELDOUT_MODELS = (api.GEMMA,)
 
 
 def main() -> int:
