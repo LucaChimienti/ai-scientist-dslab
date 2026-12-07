@@ -203,7 +203,15 @@ problems at a time. Logs: `data/code_exec_harness/logs/benchmark_v2_code_on_v3_<
 | Gemma 4 31B | 66.7 | `20261207T220332_050888Z` | `--thinking on` |
 | GLM 5.3 Flash | 91.5 | `20261207T221550_023209Z`: started 23:15 instead of Qwen, 1 exam × 2 problems at a time | `--exam-workers 1 --answer-workers 2` (GLM's default effort is high, as in its baseline) |
 
-To resume a run, use the same arguments plus `--resume <batch folder>`.
+**Switched to version 4 at 23:35.** The four runs were stopped, then resumed with
+`retry_unanswered.py --force`, which set each fingerprint to v4. The batches therefore mix versions:
+- Problems finished before 23:35 are v3: Kimi 2 exams, DeepSeek 1, GLM 1, and a few problems of the exams
+  in progress.
+- Everything after that is v4. The problems in progress at the stop were answered again from scratch.
+- Gemma's failed AllgemeineMechanik/5j8wyyn8 K1 was retried, and is recorded under `retries`.
+
+Logs after the switch: `data/code_exec_harness/logs/benchmark_v2_code_on_v4_<model>.log`. To resume one of
+these runs again, use `retry_unanswered.py --batch <batch folder> --force`.
 
 Planned once Kimi and DeepSeek are done, to keep load off the RCP-AIaaS endpoint, which those two models
 share with two of the judges:

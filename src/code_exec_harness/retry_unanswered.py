@@ -13,6 +13,9 @@ A problem is unanswered when no attempt in its folder completed (all format atte
      batch, which grades the reopened exams and leaves the others as they are.
 
 Run it only on a batch whose run has stopped. --no-resume stops after step 3; then resume with run.py.
+It also moves a stopped, unfinished batch to the current version (--force, since its summary still says
+running): problems left half-done by the stop are not retries; the resume answers them with the current
+version, along with the exams not started yet.
 
   PYTHONPATH=src .venv/bin/python -u src/code_exec_harness/retry_unanswered.py --batch <batch folder> --dry-run
   PYTHONPATH=src .venv/bin/python -u src/code_exec_harness/retry_unanswered.py --batch <batch folder> --workers 2
@@ -36,12 +39,20 @@ from baseline_multimodal_harness.models import Settings
 from code_exec_harness import answer, run
 
 
+def failed(base: Path) -> bool:
+    try:
+        return json.loads((base / "problem.json").read_text(encoding="utf-8")).get("status") == "failed"
+    except (OSError, ValueError):
+        return False  # never finished (batch stopped mid-problem): the resume answers it, not a retry
+
+
 def unanswered(run_dir: Path, exam_id: str) -> list[tuple[dict, Path]]:
-    """(problem, folder) of every problem in run_dir without a completed, valid attempt."""
+    """(problem, folder) of every problem in run_dir that failed: no completed, valid attempt."""
     references = json.loads((ROOT / "data/prepared_solutions" / exam_id / "answers.json").read_text(encoding="utf-8"))["answers"]
     page_map, names = answer.exam_problems(ROOT / "data/items" / exam_id, references, "pages")
     return [(p, run_dir / "problems" / n) for p, n in zip(page_map["problems"], names)
-            if not answer.completed_attempt(run_dir / "problems" / n, answer.problem_validator(p))]
+            if failed(run_dir / "problems" / n)
+            and not answer.completed_attempt(run_dir / "problems" / n, answer.problem_validator(p))]
 
 
 def retry_problem(exam_id: str, problem: dict, base: Path, *, model: str, settings: Settings, code: dict,
