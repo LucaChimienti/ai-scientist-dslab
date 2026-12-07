@@ -24,6 +24,8 @@ import re
 import sys
 import time
 
+from jsonschema import ValidationError
+
 from swissai import client, image_part
 from baseline_multimodal_harness.recovery import parse_json_response
 from baseline_multimodal_harness.models import Settings
@@ -36,6 +38,12 @@ OUTPUT_TURN = "Output (run {k}/{n}):\n{output}\n\n{remaining}"
 REMAINING = {True: "You may run more code, or reply with the JSON answers.",
              False: "That was your last code run. Reply now with the JSON answers only."}
 FINAL_TURN = "No more code runs are available. Reply now with the JSON answers only, no code."
+# v4: a final reply that is not valid JSON, or whose answers fail the checks, gets one repair turn in the same
+# conversation, sent with the JSON response format (where the baseline uses it) instead of failing the attempt.
+REPAIR_TURN = ("Your last reply could not be used as the answer ({reason}). Reply with the same answers as one JSON "
+               "object in the required format: an \"answers\" array with exactly the listed question_id and type "
+               "entries. JSON only, no code, no commentary.")
+
 # v3: a rate limit (HTTP 429) or server error (5xx) on a later turn is waited out and the same turn resent, so the
 # conversation is kept. Seconds, each varied by +-25 %. The first turn is left to answer.py's waits, as in the
 # baseline (nothing is lost there).
@@ -188,7 +196,7 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
                 "sandbox_backend": backend, "started_utc": datetime.now(timezone.utc).isoformat()}
     write_json(out / "provenance.json", metadata)
     started = time.monotonic()
-    runs, turns, finish_reason, final_sent = [], 0, None, False
+    runs, turns, finish_reason, final_sent, repair_sent = [], 0, None, False, False
     c = None
     try:
         c = client().with_options(timeout=settings.timeout, max_retries=0)
@@ -201,7 +209,10 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
             waits = list(TURN_WAITS)
             while True:
                 try:
-                    text, finish_reason, _ = _stream(c, {**base_request, "messages": messages}, turn_dir, settings, metadata)
+                    request = {**base_request, "messages": messages}
+                    if repair_sent and use_json_response_format(model, settings):
+                        request["response_format"] = {"type": "json_object"}  # the repair turn only
+                    text, finish_reason, _ = _stream(c, request, turn_dir, settings, metadata)
                     break
                 except Exception as exc:
                     if turns == 1 or not _transient(exc) or not waits:
@@ -218,7 +229,7 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
             if inline_reasoning:
                 with (turn_dir / "reasoning.txt").open("a", encoding="utf-8") as reasoning:
                     reasoning.write(inline_reasoning)
-            code = extract_code(answer_text) if code_rounds else None
+            code = extract_code(answer_text) if code_rounds and not repair_sent else None
             parsed = None
             if code is not None:
                 try:  # a reply may quote code and still be the final JSON
@@ -243,8 +254,20 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
                 final_sent = True
                 messages.append({"role": "user", "content": FINAL_TURN})
                 continue
-            # Final reply: parse and check exactly as the baseline.
-            answers, repair = parse_answers(answer_text, tolerant=code_rounds > 0) if parsed is None else (parsed, repair)
+            # Final reply: parse and check exactly as the baseline; in code mode one repair turn on failure (v4).
+            try:
+                answers, repair = parse_answers(answer_text, tolerant=code_rounds > 0) if parsed is None else (parsed, repair)
+                validator(answers, exam_id=identity)
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                if not code_rounds or repair_sent:
+                    raise
+                repair_sent = True
+                reason = "not valid JSON" if isinstance(exc, json.JSONDecodeError) else "the answers do not match the listed entries"
+                metadata["repair_turn"] = {"turn": turns + 1, "after": type(exc).__name__}
+                messages.append({"role": "assistant", "content": answer_text})
+                messages.append({"role": "user", "content": REPAIR_TURN.format(reason=reason)})
+                print(f"  turn {turns}: final reply unusable ({type(exc).__name__}); one JSON repair turn", flush=True)
+                continue
             for name in ("response.txt", "reasoning.txt"):  # top-level copies of the final turn
                 (out / name).write_text((turn_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
             metadata["json_repair"] = repair
@@ -254,7 +277,6 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
                 metadata["thinking_warning"] = "Thinking was requested but no reasoning was observed; endpoint behavior is unverified."
             if repair["invalid_escape_repairs"]:
                 write_json(out / "json_repair.json", repair)
-            validator(answers, exam_id=identity)
             write_json(out / "answers.json", answers)
             metadata.update(status="completed", answer_count=len(answers["answers"]))
             print(f"Saved {len(answers['answers'])} answers after {turns} turn(s), {len(runs)} code run(s): "

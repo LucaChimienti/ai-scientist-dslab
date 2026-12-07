@@ -150,10 +150,27 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(len(fake.requests), 1)
         self.assertEqual(fake.requests[0]["response_format"], {"type": "json_object"})
 
-    def test_invalid_final_answer_raises_for_the_retry_loop(self):
+    def test_invalid_final_answer_gets_one_json_repair_turn(self):
+        bad = {"answers": [ANSWERS["answers"][0]]}
+        fake, result = self.run_converse([code("print(1)"), json.dumps(bad), json.dumps(ANSWERS)], rounds=2)
+        self.assertEqual(len(json.loads(result.read_text())["answers"]), 2)
+        self.assertNotIn("response_format", fake.requests[1])
+        self.assertEqual(fake.requests[2]["response_format"], {"type": "json_object"})
+        self.assertIn("could not be used", fake.requests[2]["messages"][-1]["content"])
+        prov = json.loads(result.with_name("provenance.json").read_text())
+        self.assertEqual(prov["repair_turn"], {"turn": 3, "after": "ValueError"})
+
+    def test_broken_json_is_repaired_and_a_second_failure_ends_the_attempt(self):
+        broken = json.dumps(ANSWERS).replace('}, {', '}, S {')
+        _, result = self.run_converse([broken, json.dumps(ANSWERS)], rounds=2, name="ok")
+        self.assertTrue(result.exists())
+        with self.assertRaises(json.JSONDecodeError):
+            self.run_converse([broken, broken], rounds=2, name="twice")
+
+    def test_code_off_has_no_repair_turn(self):
         bad = {"answers": [ANSWERS["answers"][0]]}
         with self.assertRaises(ValueError):
-            self.run_converse([json.dumps(bad)], rounds=2)
+            self.run_converse([json.dumps(bad)], rounds=0, name="off")
 
 
     def test_raw_line_break_in_an_answer_is_tolerated_in_code_mode_only(self):

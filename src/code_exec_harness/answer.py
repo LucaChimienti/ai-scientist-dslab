@@ -336,7 +336,9 @@ def code_exec_record(code_rounds: int, exec_timeout: float, backend: str = "auto
             "code_note_sha256": common.object_hash(CODE_NOTE),
             # v2 (2026-12-07): no-numpy line in CODE_NOTE; control characters in strings tolerated (converse.parse_answers)
             # v3 (2026-12-07): rate limits / 5xx on later turns are waited out within the conversation (converse.TURN_WAITS)
-            "harness_version": 3, "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx"}
+            # v4 (2026-12-07): an unusable final reply gets one JSON repair turn with the JSON response format (converse.REPAIR_TURN)
+            "harness_version": 4, "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx",
+            "repair_turn": "json_response_format"}
 
 
 def timing_summary(records: list[dict]) -> dict:

@@ -48,6 +48,37 @@ Version 3 changes only how requests are retried, not what the model sees.
 - **First turn:** a rate limit on turn 1 is still handled by `answer.py`'s waits, as in the baseline. Nothing
   is lost there.
 
+## Version 4 (2026-12-07)
+Version 4 adds a JSON repair turn to `--code-exec on`. Off is unchanged.
+
+- **Repair turn:** a final reply that cannot be used gets one more turn in the same conversation. This covers
+  invalid JSON (for example Gemma's stray `S`) and answers that fail the schema or the listed entries.
+  - The model is asked to send the same answers as JSON only.
+  - This one request carries the JSON response format (where the baseline uses it), so the reply is valid
+    JSON.
+  - The code turns stay free, because they cannot use the format.
+  - If the repair reply also fails, the attempt fails as before, and the usual format retry follows.
+- **Record:** `repair_turn` in the attempt's `provenance.json`. The run fingerprint records
+  `harness_version: 4`.
+
+## Retrying unanswered problems (`retry_unanswered.py`)
+A problem whose attempts all failed is unanswered and scores 0. `retry_unanswered.py --batch <batch>` handles
+these for a batch that has stopped:
+
+1. It asks those problems again with the batch's model and settings, using the current harness version (for
+   example v4 for a v3 batch).
+2. It reopens their exams. Each judge's unchanged per-problem grades are copied back, using the baseline's
+   `fill_unanswered.restore_grades`, which it imports read-only.
+3. It resumes the batch, so only the new problems are graded.
+
+How it is recorded:
+- A retry is recorded in `problem.json` (`retry`) and in the batch summary (`retries`, which lists the
+  problems and the old `code_exec`).
+- A retry is **not** a fallback: it uses the same model, settings and effort, so the strict score keeps it.
+  If the retry itself drops to low effort, it is marked as a fallback as usual.
+
+Use `--dry-run` to list the problems without answering.
+
 ## Model-written code with preloaded helpers
 The model writes free Python. `helpers.py` preloads these names into every run, and the prompt lists them:
 
@@ -167,16 +198,19 @@ problems at a time. Logs: `data/code_exec_harness/logs/benchmark_v2_code_on_v3_<
 | model | code off: v2 baseline in `data/benchmark_sets/benchmark_v2_pages/` | code-on batch (`code_on_r4/<model>/batches/`) | extra arguments |
 |---|---|---|---|
 | Kimi K3.1 Pro | 95.3 | `20261207T220332_232297Z` | `--reasoning-effort high` |
-| Qwen 3.8 27B | 92.4 | `20261207T220332_041161Z` | |
+| Qwen 3.8 27B | 92.4 | `20261207T220332_041161Z`: **stopped at 23:15, no answers**. The SwissAI-Research endpoint did not respond (a trivial request timed out after 60 s). Relaunch fresh once it responds. | |
 | DeepSeek V4.1 Flash | 91.8 | `20261207T220332_113865Z` | |
 | Gemma 4 31B | 66.7 | `20261207T220332_050888Z` | `--thinking on` |
+| GLM 5.3 Flash | 91.5 | `20261207T221550_023209Z`: started 23:15 instead of Qwen, 1 exam × 2 problems at a time | `--exam-workers 1 --answer-workers 2` (GLM's default effort is high, as in its baseline) |
 
 To resume a run, use the same arguments plus `--resume <batch folder>`.
 
 Planned once Kimi and DeepSeek are done, to keep load off the RCP-AIaaS endpoint, which those two models
 share with two of the judges:
-- GLM 5.3 Flash (v2 baseline 91.5)
 - Mistral Small 3.2 (v2 baseline 35.5)
+- Qwen 3.8 27B, again, once its endpoint responds (it will run on version 4)
+
+Once each version-3 run finishes, its unanswered problems are retried with version 4 (`retry_unanswered.py`).
 
 Apertus 70B (4.4) and 70B-thinking (8.5) are skipped: their baselines are too low to measure an effect.
 
@@ -189,4 +223,7 @@ export PYTHONPATH=src
 .venv/bin/python -u src/code_exec_harness/run.py --model M --code-exec on  --exam-workers 2 &
 .venv/bin/python -u src/code_exec_harness/run.py --model M --code-exec off --exam-workers 2 &
 .venv/bin/python src/code_exec_harness/run.py --model M --code-exec on --resume data/code_exec_harness/runs/code_on_r4/<model>/batches/<id>
+# after a batch has stopped: re-answer its unanswered problems with the current version, then regrade
+.venv/bin/python -u src/code_exec_harness/retry_unanswered.py --batch <batch folder> --dry-run
+nohup .venv/bin/python -u src/code_exec_harness/retry_unanswered.py --batch <batch folder> --workers 2 > <log> 2>&1 &
 ```
