@@ -1,0 +1,177 @@
+"""Code-execution harness: sandbox limits, helpers, the conversation loop (fake client), off = baseline prompt."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from baseline_multimodal_harness import per_problem
+from baseline_multimodal_harness.models import Settings
+from code_exec_harness import answer, converse, sandbox
+
+MODEL = "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+PROBLEM = {"problem_id": "1", "title": "Pendel", "pages": [1, 2], "parts": [
+    {"question_id": "1a", "type": "free_response", "max_points": 2, "question": "v?"},
+    {"question_id": "1b", "type": "multiple_choice", "max_points": 1, "question": "which?", "options": {"a": "x"}}]}
+ANSWERS = {"answers": [{"question_id": "1a", "type": "free_response", "answer": "v = 6.26 m/s"},
+                       {"question_id": "1b", "type": "multiple_choice", "answer": "a"}]}
+
+
+class FakeStream:
+    def __init__(self, text):
+        self.text = text
+
+    def __enter__(self):
+        delta = SimpleNamespace(content=self.text, reasoning_content=None)
+        yield_ = [SimpleNamespace(model=MODEL, id="r", usage=None,
+                                  choices=[SimpleNamespace(delta=delta, finish_reason="stop")]),
+                  SimpleNamespace(model=MODEL, id="r", choices=[],
+                                  usage=SimpleNamespace(model_dump=lambda: {"prompt_tokens": 10, "completion_tokens": 5}))]
+        return iter(yield_)
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeClient:
+    """Replies in order; records every request's messages."""
+    def __init__(self, replies):
+        self.replies, self.requests = list(replies), []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def with_options(self, **_):
+        return self
+
+    def create(self, **request):
+        self.requests.append(json.loads(json.dumps(request, default=str)))
+        return FakeStream(self.replies.pop(0))
+
+    def close(self):
+        pass
+
+
+def code(text):
+    return f"```python\n{text}\n```"
+
+
+class SandboxTests(unittest.TestCase):
+    def run_code(self, text, timeout=10):
+        return sandbox.run_code(text, timeout=timeout, backend="audit")
+
+    def test_helpers_and_final_expression(self):
+        r = self.run_code("x = sp.symbols('x')\nprint(sp.integrate(x**2, (x, 0, 3)))\n"
+                          "round(to_unit(sp.sqrt(2*const.g*2*u.m), u.m/u.s), 2)")
+        self.assertEqual(r.exit_code, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["9", "6.26"])
+
+    def test_dims_and_wrong_units(self):
+        r = self.run_code("print(dims(u.N*u.m))\nto_unit(u.N, u.m)")
+        self.assertIn("length**2*mass/time**2", r.stdout)
+        self.assertIn("dimensions differ", r.stderr)
+
+    def test_repository_files_network_and_processes_are_refused(self):
+        secret = Path(sandbox.HERE).parents[1] / "src" / "swissai.py"
+        for text in (f"open({str(secret)!r}).read()", f"import os\nos.listdir({str(secret.parent)!r})",
+                     "open('/work/x.txt', 'w')", "import socket\nsocket.socket().connect(('127.0.0.1', 9))",
+                     "import os\nos.system('true')", "import subprocess\nsubprocess.run(['true'])",
+                     "import ctypes", "import multiprocessing"):
+            r = self.run_code(text)
+            self.assertNotEqual(r.exit_code, 0, text)
+            self.assertTrue("not allowed in the sandbox" in r.stderr or "PermissionError" in r.stderr, (text, r.stderr))
+
+    def test_environment_has_no_credentials_and_work_folder_is_writable(self):
+        r = self.run_code("import os\nopen('a.txt', 'w').write('ok')\nprint(open('a.txt').read(), sorted(os.environ))")
+        self.assertEqual(r.exit_code, 0, r.stderr)
+        self.assertIn("ok", r.stdout)
+        self.assertNotIn("KEY", r.stdout)
+
+    def test_time_memory_and_output_limits(self):
+        r = self.run_code("while True: pass", timeout=2)
+        self.assertTrue(r.timed_out)
+        self.assertIn("time limit", r.feedback())
+        r = self.run_code("a = bytearray(8 * 1024**3)")
+        self.assertIn("MemoryError", r.stderr)
+        r = self.run_code("print('x' * 100000)")
+        self.assertLessEqual(len(r.feedback()), sandbox.MAX_OUTPUT_CHARS + 100)
+        self.assertIn("truncated", r.feedback())
+
+    def test_no_output_hint(self):
+        self.assertIn("print()", self.run_code("x = 1").feedback())
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name) / "items/PhysikI/abc"
+        (self.folder / "pages").mkdir(parents=True)
+        for n in (1, 2):
+            (self.folder / f"pages/exam_p{n:02d}.png").write_bytes(b"png")
+        self.pages = sorted((self.folder / "pages").glob("*.png"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_converse(self, replies, rounds, name="a"):
+        fake = FakeClient(replies)
+        with patch.object(converse, "client", return_value=fake), patch.object(converse, "image_part", lambda b: {"type": "image"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = converse.converse(self.folder, self.pages, Path(self.tmp.name) / name, model=MODEL,
+                                       prompt="P", settings=Settings(), validator=answer.problem_validator(PROBLEM),
+                                       answer_schema={}, code_rounds=rounds, backend="audit")
+        return fake, result
+
+    def test_code_then_answers(self):
+        fake, result = self.run_converse([code("print(2 + 3)"), json.dumps(ANSWERS)], rounds=2)
+        self.assertEqual(json.loads(result.read_text())["answers"][0]["answer"], "v = 6.26 m/s")
+        second = fake.requests[1]["messages"]
+        self.assertEqual([m["role"] for m in second], ["user", "assistant", "user"])
+        self.assertTrue(second[2]["content"].startswith("Output (run 1/2):\n5"))
+        self.assertNotIn("response_format", fake.requests[0])
+        prov = json.loads(result.with_name("provenance.json").read_text())
+        self.assertEqual((prov["turns"], prov["code_run_count"], prov["usage"]["prompt_tokens"]), (2, 1, 20))
+        self.assertTrue((result.parent / "turns/01/code.py").exists())
+        self.assertEqual(json.loads((result.parent / "turns/01/exec.json").read_text())["stdout"].strip(), "5")
+
+    def test_budget_exhausted_gets_one_final_turn(self):
+        fake, result = self.run_converse([code("print(1)"), code("print(2)"), json.dumps(ANSWERS)], rounds=1)
+        self.assertIn("last code run", fake.requests[1]["messages"][-1]["content"])
+        self.assertEqual(fake.requests[2]["messages"][-1]["content"], converse.FINAL_TURN)
+        self.assertEqual(json.loads(result.with_name("provenance.json").read_text())["code_run_count"], 1)
+
+    def test_model_that_keeps_asking_for_code_fails_the_attempt(self):
+        with self.assertRaises(ValueError):
+            self.run_converse([code("1"), code("2"), code("3")], rounds=1)
+
+    def test_off_is_one_turn_with_the_baseline_request(self):
+        fake, _ = self.run_converse([json.dumps(ANSWERS)], rounds=0)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(fake.requests[0]["response_format"], {"type": "json_object"})
+
+    def test_invalid_final_answer_raises_for_the_retry_loop(self):
+        bad = {"answers": [ANSWERS["answers"][0]]}
+        with self.assertRaises(ValueError):
+            self.run_converse([json.dumps(bad)], rounds=2)
+
+
+class PromptTests(unittest.TestCase):
+    def test_off_prompt_is_the_baseline_prompt(self):
+        for mode in ("pages",):
+            self.assertEqual(answer.problem_prompt(PROBLEM, mode), per_problem.problem_prompt(PROBLEM, mode))
+            self.assertEqual(answer.prompt_template(mode), per_problem.prompt_template(mode))
+
+    def test_on_prompt_appends_the_code_note(self):
+        text = answer.problem_prompt(PROBLEM, "pages", code_rounds=3, exec_timeout=15)
+        self.assertTrue(text.startswith(per_problem.problem_prompt(PROBLEM, "pages")))
+        self.assertIn("at most 3", text)
+        self.assertIn("15 s limit", text)
+
+    def test_prompt_lists_every_helper(self):
+        for name in ("to_unit", "dims", "num", "nsolve", "const.g", "u.m"):
+            self.assertIn(name, answer.CODE_NOTE)
+
+
+if __name__ == "__main__":
+    unittest.main()
