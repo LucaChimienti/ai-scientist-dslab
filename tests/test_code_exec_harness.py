@@ -174,6 +174,40 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(repair, {"invalid_escape_repairs": 1, "control_characters_allowed": True})
 
 
+    def test_rate_limit_on_a_later_turn_resends_that_turn(self):
+        class Limited(Exception):
+            status_code = 429
+        fake = FakeClient([code("print(5)"), json.dumps(ANSWERS)])
+        create, calls = fake.create, []
+        def flaky(**request):
+            calls.append(1)
+            if len(calls) == 2:
+                raise Limited()
+            return create(**request)
+        fake.chat.completions.create = flaky
+        with patch.object(converse, "client", return_value=fake), patch.object(converse, "image_part", lambda b: {"type": "image"}), \
+                patch.object(converse.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = converse.converse(self.folder, self.pages, Path(self.tmp.name) / "r", model=MODEL, prompt="P",
+                                       settings=Settings(), validator=answer.problem_validator(PROBLEM),
+                                       answer_schema={}, code_rounds=2, backend="audit")
+        self.assertEqual(len([c for c in sleep.call_args_list if c.args and c.args[0] >= 20]), 1)  # one rate-limit wait
+        prov = json.loads(result.with_name("provenance.json").read_text())
+        self.assertEqual((prov["turns"], prov["turn_retries"][0]["turn"], prov["code_run_count"]), (2, 2, 1))
+        self.assertEqual(fake.requests[1]["messages"][-1]["content"][:16], "Output (run 1/2)")
+
+    def test_rate_limit_on_the_first_turn_is_left_to_the_attempt_loop(self):
+        class Limited(Exception):
+            status_code = 429
+        fake = FakeClient([])
+        fake.chat.completions.create = lambda **r: (_ for _ in ()).throw(Limited())
+        with patch.object(converse, "client", return_value=fake), patch.object(converse, "image_part", lambda b: {"type": "image"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(Limited):
+                converse.converse(self.folder, self.pages, Path(self.tmp.name) / "f", model=MODEL, prompt="P",
+                                  settings=Settings(), validator=answer.problem_validator(PROBLEM),
+                                  answer_schema={}, code_rounds=2, backend="audit")
+
+
 class PromptTests(unittest.TestCase):
     def test_off_prompt_is_the_baseline_prompt(self):
         for mode in ("pages",):

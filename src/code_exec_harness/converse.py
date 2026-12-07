@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import random
 import re
 import sys
 import time
@@ -35,6 +36,15 @@ OUTPUT_TURN = "Output (run {k}/{n}):\n{output}\n\n{remaining}"
 REMAINING = {True: "You may run more code, or reply with the JSON answers.",
              False: "That was your last code run. Reply now with the JSON answers only."}
 FINAL_TURN = "No more code runs are available. Reply now with the JSON answers only, no code."
+# v3: a rate limit (HTTP 429) or server error (5xx) on a later turn is waited out and the same turn resent, so the
+# conversation is kept. Seconds, each varied by +-25 %. The first turn is left to answer.py's waits, as in the
+# baseline (nothing is lost there).
+TURN_WAITS = (30, 60, 120, 240, 300, 300, 300, 300, 300, 300)
+
+
+def _transient(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status is not None and (status == 429 or status >= 500)
 
 
 def write_json(path: Path, value) -> None:
@@ -188,7 +198,19 @@ def converse(exam_dir: Path, pages: list[Path], out: Path, *, model: str, prompt
             turn_dir.mkdir(parents=True)
             if turns > 1:
                 write_json(turn_dir / "request_delta.json", messages[-2:])  # assistant reply + new user turn
-            text, finish_reason, _ = _stream(c, {**base_request, "messages": messages}, turn_dir, settings, metadata)
+            waits = list(TURN_WAITS)
+            while True:
+                try:
+                    text, finish_reason, _ = _stream(c, {**base_request, "messages": messages}, turn_dir, settings, metadata)
+                    break
+                except Exception as exc:
+                    if turns == 1 or not _transient(exc) or not waits:
+                        raise
+                    wait = round(waits.pop(0) * random.uniform(0.75, 1.25))
+                    metadata.setdefault("turn_retries", []).append(
+                        {"turn": turns, "http_status": getattr(exc, "status_code", None), "wait_seconds": wait})
+                    print(f"  turn {turns}: HTTP {getattr(exc, 'status_code', None)}; resending in {wait} s", flush=True)
+                    time.sleep(wait)
             metadata["finish_reason"] = finish_reason
             if finish_reason != "stop":
                 raise ValueError(f"Incomplete response: finish_reason={finish_reason!r}; raw output preserved")

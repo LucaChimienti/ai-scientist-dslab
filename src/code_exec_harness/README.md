@@ -35,6 +35,19 @@ The run fingerprint records `harness_version: 2`, so a version-1 batch cannot be
 Version-1 batches, stopped after their first two graded exams, are kept for reference:
 `code_on_r4/<model>/batches/20261207T1359*` for GLM, Qwen and DeepSeek.
 
+## Version 3 (2026-12-07)
+Version 3 changes only how requests are retried, not what the model sees.
+
+- **Rate limits within a conversation:** a rate limit (HTTP 429) or server error (5xx) on turn 2 or later is
+  waited out, and the same turn is resent (`converse.TURN_WAITS`).
+  - Before, the whole attempt failed and the conversation restarted from scratch. Each code turn is a separate
+    request, so code mode was exposed far more often than code off.
+  - Mistral's first version-2 code-on run spent 3–4 attempts per problem this way.
+- **Record:** retries are listed as `turn_retries` in the attempt's `provenance.json`. The run fingerprint
+  records `harness_version: 3`.
+- **First turn:** a rate limit on turn 1 is still handled by `answer.py`'s waits, as in the baseline. Nothing
+  is lost there.
+
 ## Model-written code with preloaded helpers
 The model writes free Python. `helpers.py` preloads these names into every run, and the prompt lists them:
 
@@ -118,6 +131,54 @@ Other baselines are not equivalent to code off:
   the 12 validation exams.
 
 All four of these models need a `--code-exec off` run of their own.
+
+## Results (validation_set_v1, 12 exams, three judges), 2026-12-07
+Batches are under `data/code_exec_harness/runs/<condition>/<model>/batches/`. Every row has one run per
+condition at temperature 0 with default effort; code on means up to 4 code runs per problem.
+
+| model | code off | code on | diff | code used | off batch | on batch (version) |
+|---|---|---|---|---|---|---|
+| Qwen 3.8 27B | 91.9 | 93.0 | +1.0 | 31/66 problems, 36 runs | judge-study table above | `20261207T144915_358423Z` (v2) |
+| GLM 5.3 Flash | 88.9 | 89.7 | +0.8 (+0.2 without r2v80j3m) | 50/66, 59 runs | judge-study table above | `20261207T144525_419620Z` (v2) |
+| Mistral Small 3.2 | 33.5 | 27.5 | **−6.0** | 45/66, 129 runs | `code_off/…/20261207T171158_473945Z` | `20261207T171822_370317Z` (v3) |
+
+How to read it:
+- For the strong models, code gives about +1 point, which is within single-run noise. Two exam-level outliers
+  are not code effects:
+  - **MathematischeMethodenderPhysikI/r2v80j3m, GLM +7.8:** in GLM's code-off (baseline) run, every formula of
+    problem 5 is missing. The model wrote `\n` wherever LaTeX should be, apparently because the JSON
+    response-format grammar does not let a lone backslash through. Across all baseline answers on this set it
+    happened in 6 of 259 free-response parts (GLM), and 0 for Qwen and DeepSeek. Code mode does not use the
+    format option, so it cannot hit this.
+  - **PhysikIII/x7zpn2rc (GLM +15.2, Qwen +7.4):** the exam has few points, and problem 2 hit a time limit in
+    the code-on runs and was answered at low effort. Qwen ran no code there at all.
+- **Mistral:** code hurts. It loses on 8 of 12 exams, and all three judges agree (−5.6, −4.9, −7.6). About
+  half of its code runs end in an error, its final answers are shorter (median free-response length 280 vs
+  350 characters), and it spends turns fixing its own code.
+- GLM's two −6.5 exams (AllgemeineMechanik/dwpi9eis, Elektrodynamik/z3y3vanm) have not been examined.
+- Superseded runs: the version-1 batches `20261207T1359*` (GLM, Qwen, DeepSeek), and Mistral's first v2
+  code-on batch `20261207T171158_432302Z`, abandoned because rate limits restarted its conversations, which
+  led to version 3.
+
+## Benchmark v2 (40 exams): code-on runs started 2026-12-07 23:03 on student-cluster1
+These are version 3, graded by three judges, with each model at its v2 baseline settings and 2 exams × 2
+problems at a time. Logs: `data/code_exec_harness/logs/benchmark_v2_code_on_v3_<model>.log`.
+
+| model | code off: v2 baseline in `data/benchmark_sets/benchmark_v2_pages/` | code-on batch (`code_on_r4/<model>/batches/`) | extra arguments |
+|---|---|---|---|
+| Kimi K3.1 Pro | 95.3 | `20261207T220332_232297Z` | `--reasoning-effort high` |
+| Qwen 3.8 27B | 92.4 | `20261207T220332_041161Z` | |
+| DeepSeek V4.1 Flash | 91.8 | `20261207T220332_113865Z` | |
+| Gemma 4 31B | 66.7 | `20261207T220332_050888Z` | `--thinking on` |
+
+To resume a run, use the same arguments plus `--resume <batch folder>`.
+
+Planned once Kimi and DeepSeek are done, to keep load off the RCP-AIaaS endpoint, which those two models
+share with two of the judges:
+- GLM 5.3 Flash (v2 baseline 91.5)
+- Mistral Small 3.2 (v2 baseline 35.5)
+
+Apertus 70B (4.4) and 70B-thinking (8.5) are skipped: their baselines are too low to measure an effect.
 
 ## Commands (from the repository root)
 ```bash

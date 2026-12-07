@@ -335,7 +335,8 @@ def code_exec_record(code_rounds: int, exec_timeout: float, backend: str = "auto
             "backend": sandbox.choose_backend(backend), "helpers_sha256": sandbox.helpers_sha256(),
             "code_note_sha256": common.object_hash(CODE_NOTE),
             # v2 (2026-12-07): no-numpy line in CODE_NOTE; control characters in strings tolerated (converse.parse_answers)
-            "harness_version": 2, "json_control_characters": "tolerated"}
+            # v3 (2026-12-07): rate limits / 5xx on later turns are waited out within the conversation (converse.TURN_WAITS)
+            "harness_version": 3, "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx"}
 
 
 def timing_summary(records: list[dict]) -> dict:
