@@ -81,6 +81,10 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="List the unanswered problems only")
     parser.add_argument("--no-resume", action="store_true", help="Answer and reopen only; resume with run.py later")
     parser.add_argument("--force", action="store_true", help="Run although the summary says the batch is running")
+    parser.add_argument("--only-empty-exams", action="store_true",
+                        help="Retry only exams in which every problem failed (no answers at all)")
+    parser.add_argument("--grade-only", action="store_true",
+                        help="Retry nothing: only resume, which grades exams whose grading failed (e.g. judge rate limits)")
     args = parser.parse_args()
 
     batch = args.batch.resolve()
@@ -96,6 +100,12 @@ def main() -> int:
 
     jobs = [(entry, problem, base) for entry in summary["exams"] if entry.get("answer_dir")
             for problem, base in unanswered(Path(entry["answer_dir"]), entry["exam_id"])]
+    if args.grade_only:
+        jobs = []
+    if args.only_empty_exams:  # exams where every problem failed (no answers at all)
+        empty = {e["exam_id"] for e in summary["exams"] if e.get("answer_dir") and not e.get("answers_path")
+                 and len(unanswered(Path(e["answer_dir"]), e["exam_id"])) == len(list(Path(e["answer_dir"]).glob("problems/*")))}
+        jobs = [j for j in jobs if j[0]["exam_id"] in empty]
     unfinished = [e["exam_id"] for e in summary["exams"] if e["status"] not in {"completed", "failed"}]
     print(f"{model}: {len(jobs)} unanswered problems in {len({e['exam_id'] for e, _, _ in jobs})} exams "
           f"(harness v{old_code.get('harness_version', 1)} -> v{new_code['harness_version']}); "

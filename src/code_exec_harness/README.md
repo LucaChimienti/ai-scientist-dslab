@@ -220,6 +220,13 @@ share with two of the judges:
 
 Once each version-3 run finishes, its unanswered problems are retried with version 4 (`retry_unanswered.py`).
 
+**2026-12-08 evening.** All four runs finished answering. Their ungraded exams (judges rate-limited) are being
+graded one model at a time (`retry_unanswered.py --grade-only`, `logs/grade_chain.sh`). When that ends,
+`logs/after_grading.sh` starts, in parallel and at 1 exam × 2 problems each:
+- Gemma: its 3 exams in which every problem failed are answered again (`--only-empty-exams`);
+- Qwen 3.8 27B on v4, a fresh batch (its endpoint answers again);
+- Mistral Small 3.2 on v4.
+
 Apertus 70B (4.4) and 70B-thinking (8.5) are skipped: their baselines are too low to measure an effect.
 
 ## Commands (from the repository root)
