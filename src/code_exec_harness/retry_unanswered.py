@@ -23,6 +23,7 @@ version, along with the exams not started yet.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -56,19 +57,28 @@ def unanswered(run_dir: Path, exam_id: str) -> list[tuple[dict, Path]]:
 
 
 def retry_problem(exam_id: str, problem: dict, base: Path, *, model: str, settings: Settings, code: dict,
-                  effort_fallback: bool, stamp: str) -> bool:
+                  effort_fallback: bool, stamp: str, thinking_off: bool = False) -> bool:
     try:
         before = json.loads((base / "problem.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         before = {}
+    if thinking_off:  # as baseline fill_unanswered.py --thinking-off: same batch settings, thinking off, no effort fallback
+        settings, effort_fallback = replace(settings, thinking="off"), False
     record = answer.answer_problem(ROOT / "data/items" / exam_id, problem, base, model=model, settings=settings,
                                    mode="pages", effort_fallback=effort_fallback, code_rounds=code["rounds"],
                                    exec_timeout=code["exec_timeout"], backend=code["backend"])
     record = {k: v for k, v in record.items() if k != "answers"}
     record["attempts"] = [*before.get("attempts", []), *record.get("attempts", [])]
-    record["retry"] = {"utc": stamp, "harness_version": answer.code_exec_record(1, 1)["harness_version"],
-                       "before": {k: before.get(k) for k in ("status", "error_type", "effort", "attempt_count")},
-                       "reason": "unanswered; retry_unanswered.py"}
+    before_info = {k: before.get(k) for k in ("status", "error_type", "effort", "attempt_count")}
+    if thinking_off:
+        if record["status"] == "completed":  # a fallback, like the baseline's fills: the strict score counts it as 0
+            record["fallback"] = {"from_effort": before.get("effort"), "error_type": before.get("error_type"),
+                                  "attempt": (before.get("attempts") or [None])[-1], "to": "thinking off",
+                                  "reason": "unanswered with thinking on; retry_unanswered.py --thinking-off "
+                                            "(as baseline fill_unanswered.py --thinking-off)"}
+    else:
+        record["retry"] = {"utc": stamp, "harness_version": answer.code_exec_record(1, 1)["harness_version"],
+                           "before": before_info, "reason": "unanswered; retry_unanswered.py"}
     answer.write_json(base / "problem.json", record)
     return record["status"] == "completed"
 
@@ -83,6 +93,8 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Run although the summary says the batch is running")
     parser.add_argument("--only-empty-exams", action="store_true",
                         help="Retry only exams in which every problem failed (no answers at all)")
+    parser.add_argument("--thinking-off", action="store_true",
+                        help="Fill with thinking off, recorded as a fallback (as baseline fill_unanswered.py --thinking-off)")
     parser.add_argument("--grade-only", action="store_true",
                         help="Retry nothing: only resume, which grades exams whose grading failed (e.g. judge rate limits)")
     args = parser.parse_args()
@@ -122,7 +134,7 @@ def main() -> int:
     def retry(job) -> bool:
         entry, problem, base = job
         ok = retry_problem(entry["exam_id"], problem, base, model=model, settings=settings, code=new_code,
-                           effort_fallback=effort_fallback, stamp=stamp)
+                           effort_fallback=effort_fallback, stamp=stamp, thinking_off=args.thinking_off)
         print(f"  {entry['exam_id']} {problem['problem_id']}: {'answered' if ok else 'still unanswered'}", flush=True)
         return ok
 
@@ -143,8 +155,8 @@ def main() -> int:
         reopened.append(entry["exam_id"])
     summary["status"] = "failed"
     summary["fingerprint"]["code_exec"] = new_code
-    summary.setdefault("retries", []).append({
-        "utc": stamp, "method": "retry_unanswered", "code_exec_before": old_code,
+    summary.setdefault("fills" if args.thinking_off else "retries", []).append({
+        "utc": stamp, "method": "thinking_off" if args.thinking_off else "retry_unanswered", "code_exec_before": old_code,
         "harness_version": new_code["harness_version"], "problems_retried": len(results),
         "problems_answered": sum(results), "problems_still_unanswered": len(results) - sum(results),
         "retried_problems": [f"{e['exam_id']}:{p['problem_id']}" for e, p, _ in jobs],
