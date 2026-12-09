@@ -419,8 +419,11 @@ def exam_problems(folder: Path, references: list[dict], mode: str = "pages") -> 
 
 def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: str, settings: Settings,
                 workers: int = 4, mode: str = "pages", effort_fallback: bool = True, code_rounds: int = 0,
-                exec_timeout: float = sandbox.DEFAULT_TIMEOUT, backend: str = "auto") -> Path:
-    """Answer every problem (`workers` at a time) and merge into run_dir/answers.json."""
+                exec_timeout: float = sandbox.DEFAULT_TIMEOUT, backend: str = "auto", retry_failed: bool = True) -> Path:
+    """Answer every problem (`workers` at a time) and merge into run_dir/answers.json.
+
+    retry_failed=False keeps a problem that already failed (problem.json) as failed instead of asking it
+    again: retry tools use it to merge and regrade an exam without retrying its other failures."""
     page_map, names = exam_problems(folder, references, mode)
     settings.request_options(model)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -428,6 +431,11 @@ def answer_exam(folder: Path, references: list[dict], run_dir: Path, *, model: s
     def one(item):
         problem, name = item
         shown = {"pages": problem["pages"], "text": []}[mode]
+        base = run_dir / "problems" / name
+        if not retry_failed and (base / "problem.json").exists() and not completed_attempt(base, problem_validator(problem)):
+            record = json.loads((base / "problem.json").read_text(encoding="utf-8"))
+            if record.get("status") == "failed":
+                return record
         print(f"  Problem {problem['problem_id']}: {len(problem['parts'])} parts, pages {shown}", flush=True)
         return answer_problem(folder, problem, run_dir / "problems" / name, model=model, settings=settings,
                               mode=mode, effort_fallback=effort_fallback, code_rounds=code_rounds,

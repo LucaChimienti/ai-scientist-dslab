@@ -56,6 +56,24 @@ def unanswered(run_dir: Path, exam_id: str) -> list[tuple[dict, Path]]:
             and not answer.completed_attempt(run_dir / "problems" / n, answer.problem_validator(p))]
 
 
+def by_error(run_dir: Path, exam_id: str, error: str) -> list[tuple[dict, Path]]:
+    """Problems that failed with `error` (e.g. RateLimitError: never answered by the model), including those
+    filled afterwards with thinking off: they get a normal retry, and the fill is replaced if it succeeds."""
+    references = json.loads((ROOT / "data/prepared_solutions" / exam_id / "answers.json").read_text(encoding="utf-8"))["answers"]
+    page_map, names = answer.exam_problems(ROOT / "data/items" / exam_id, references, "pages")
+    out = []
+    for p, n in zip(page_map["problems"], names):
+        try:
+            record = json.loads((run_dir / "problems" / n / "problem.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        filled = record.get("status") == "completed" and (record.get("fallback") or {}).get("to") == "thinking off"
+        if (record.get("status") == "failed" and record.get("error_type") == error) or (
+                filled and record["fallback"].get("error_type") == error):
+            out.append((p, run_dir / "problems" / n))
+    return out
+
+
 def retry_problem(exam_id: str, problem: dict, base: Path, *, model: str, settings: Settings, code: dict,
                   effort_fallback: bool, stamp: str, thinking_off: bool = False) -> bool:
     try:
@@ -64,9 +82,20 @@ def retry_problem(exam_id: str, problem: dict, base: Path, *, model: str, settin
         before = {}
     if thinking_off:  # as baseline fill_unanswered.py --thinking-off: same batch settings, thinking off, no effort fallback
         settings, effort_fallback = replace(settings, thinking="off"), False
+    # A filled problem (thinking off) is retried with the batch's settings: set its answer aside, so the
+    # harness does not reuse it; put it back if the retry fails.
+    hidden = [a for a in base.glob("*/answers.json")] if before.get("fallback") and before.get("status") == "completed" else []
+    for a in hidden:
+        a.rename(a.with_name("answers.superseded.json"))
     record = answer.answer_problem(ROOT / "data/items" / exam_id, problem, base, model=model, settings=settings,
                                    mode="pages", effort_fallback=effort_fallback, code_rounds=code["rounds"],
                                    exec_timeout=code["exec_timeout"], backend=code["backend"])
+    if hidden and record["status"] != "completed":
+        for a in hidden:
+            a.with_name("answers.superseded.json").rename(a)
+        before.setdefault("retries_failed", []).append({"utc": stamp, "attempts": record.get("attempts", [])})
+        answer.write_json(base / "problem.json", before)
+        return False
     record = {k: v for k, v in record.items() if k != "answers"}
     record["attempts"] = [*before.get("attempts", []), *record.get("attempts", [])]
     before_info = {k: before.get(k) for k in ("status", "error_type", "effort", "attempt_count")}
@@ -79,6 +108,8 @@ def retry_problem(exam_id: str, problem: dict, base: Path, *, model: str, settin
     else:
         record["retry"] = {"utc": stamp, "harness_version": answer.code_exec_record(1, 1)["harness_version"],
                            "before": before_info, "reason": "unanswered; retry_unanswered.py"}
+        if hidden:
+            record["retry"]["replaced_fill"] = before.get("fallback")
     answer.write_json(base / "problem.json", record)
     return record["status"] == "completed"
 
@@ -93,6 +124,9 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Run although the summary says the batch is running")
     parser.add_argument("--only-empty-exams", action="store_true",
                         help="Retry only exams in which every problem failed (no answers at all)")
+    parser.add_argument("--only-error", metavar="ERROR",
+                        help="Retry only problems that failed with this error, e.g. RateLimitError (never answered); "
+                             "a thinking-off fill of such a problem is replaced if the retry succeeds")
     parser.add_argument("--thinking-off", action="store_true",
                         help="Fill with thinking off, recorded as a fallback (as baseline fill_unanswered.py --thinking-off)")
     parser.add_argument("--grade-only", action="store_true",
@@ -112,6 +146,9 @@ def main() -> int:
 
     jobs = [(entry, problem, base) for entry in summary["exams"] if entry.get("answer_dir")
             for problem, base in unanswered(Path(entry["answer_dir"]), entry["exam_id"])]
+    if args.only_error:
+        jobs = [(entry, problem, base) for entry in summary["exams"] if entry.get("answer_dir")
+                for problem, base in by_error(Path(entry["answer_dir"]), entry["exam_id"], args.only_error)]
     if args.grade_only:
         jobs = []
     if args.only_empty_exams:  # exams where every problem failed (no answers at all)
@@ -155,8 +192,11 @@ def main() -> int:
         reopened.append(entry["exam_id"])
     summary["status"] = "failed"
     summary["fingerprint"]["code_exec"] = new_code
+    old_policy = summary["fingerprint"].get("recovery_policy")
+    summary["fingerprint"]["recovery_policy"] = answer.POLICY
     summary.setdefault("fills" if args.thinking_off else "retries", []).append({
         "utc": stamp, "method": "thinking_off" if args.thinking_off else "retry_unanswered", "code_exec_before": old_code,
+        "recovery_policy_before": old_policy, "only_error": args.only_error,
         "harness_version": new_code["harness_version"], "problems_retried": len(results),
         "problems_answered": sum(results), "problems_still_unanswered": len(results) - sum(results),
         "retried_problems": [f"{e['exam_id']}:{p['problem_id']}" for e, p, _ in jobs],
@@ -175,7 +215,8 @@ def main() -> int:
     result = run.benchmark(manifest, model=model, settings=settings, code_rounds=old_code["rounds"],
                            exec_timeout=old_code["exec_timeout"], backend=old_code["backend"], judge_set=judge_set,
                            resume=batch, answer_workers=args.workers, exam_workers=args.exam_workers,
-                           input_mode=fingerprint["input"], effort_fallback=effort_fallback)
+                           input_mode=fingerprint["input"], effort_fallback=effort_fallback,
+                           retry_failed=False)  # only the problems retried above; other failures stay as they are
     return int(result["status"] == "failed")
 
 

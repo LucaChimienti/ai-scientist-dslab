@@ -1,0 +1,116 @@
+"""Code off: re-answer the problems a baseline batch lost to rate limits, on a copy; record a corrected score.
+
+A problem that failed with RateLimitError was never answered by the model (every request was refused). The
+baseline's batches and outputs are frozen, so this script works on copies:
+  1. copies each affected exam run folder (data/benchmark_sets/...) to
+     data/code_exec_harness/baseline_rate_limit_retries/<model>/<exam>/<run>/;
+  2. answers the rate-limited problems there with the baseline request (answer.py with code_rounds=0 sends
+     exactly the baseline per-problem request), recorded as `retry` on the problem;
+  3. merges the exam's answers, copies back each judge's unchanged per-problem grades (baseline
+     fill_unanswered.restore_grades) and grades the rest with the baseline's judges and settings;
+  4. writes <model>/summary.json: the original batch score, the retried exams (old and new percentages), and the
+     corrected benchmark score with those exams replaced (normal and strict).
+
+  PYTHONPATH=src .venv/bin/python -u src/code_exec_harness/retry_baseline_rate_limited.py --batch <baseline batch> --dry-run
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from swissai import ROOT
+from baseline_multimodal_harness import batch_common as common
+from baseline_multimodal_harness.eval import grade_exam
+from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES, number
+from baseline_multimodal_harness.fill_unanswered import restore_grades
+from baseline_multimodal_harness.models import Settings
+from baseline_multimodal_harness.output_paths import model_slug
+from baseline_multimodal_harness.run_benchmark import JUDGE_DEFAULTS, strict_percentage
+
+from code_exec_harness import answer
+from code_exec_harness.retry_unanswered import by_error, retry_problem
+
+OUT = ROOT / "data" / "code_exec_harness" / "baseline_rate_limit_retries"
+CODE_OFF = {"rounds": 0, "exec_timeout": 20.0, "backend": "auto"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--batch", type=Path, required=True, help="Baseline batch folder (contains summary.json)")
+    parser.add_argument("--error", default="RateLimitError")
+    parser.add_argument("--judge-workers", type=int, default=2, help="Judge requests at a time per judge")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    summary = json.loads((args.batch.resolve() / "summary.json").read_text(encoding="utf-8"))
+    fp, model = summary["fingerprint"], summary["model"]
+    grading = {k: v for k, v in JUDGE_DEFAULTS.items() if k != "workers"}
+    answer_judges = list(fp["judges"])
+    if fp["grading_settings"] != grading or answer_judges != list(JUDGES):
+        raise SystemExit("The batch was graded with other judge settings; its scores would not be comparable")
+    settings = Settings(**{k: fp["settings"][k] for k in Settings.__dataclass_fields__})
+    effort_fallback = bool(fp.get("fallback_settings"))
+    jobs = [(e, p, base) for e in summary["exams"] if e.get("answer_dir")
+            for p, base in by_error(Path(e["answer_dir"]), e["exam_id"], args.error)]
+    print(f"{model}: {len(jobs)} problems lost to {args.error} in {len({e['exam_id'] for e, _, _ in jobs})} exams "
+          f"(batch score {summary['benchmark_score_percent']:.2f})")
+    for e, p, _ in jobs:
+        print(f"  {e['exam_id']} {p['problem_id']}")
+    if args.dry_run or not jobs:
+        return 0
+
+    root = OUT / model_slug(model)
+    stamp = common.run_id()
+    results_path = root / "summary.json"
+    results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {
+        "model": model, "source_batch": str(args.batch.resolve()), "error": args.error,
+        "batch_score_percent": summary["benchmark_score_percent"],
+        "batch_score_strict_percent": summary.get("benchmark_score_strict_percent"), "exams": {}}
+    for exam_id in sorted({e["exam_id"] for e, _, _ in jobs}):
+        entry = next(e for e in summary["exams"] if e["exam_id"] == exam_id)
+        source = Path(entry["answer_dir"])
+        copy = root / exam_id / source.name
+        if not copy.exists():
+            shutil.copytree(source, copy)
+        folder = ROOT / "data/items" / exam_id
+        for _, problem, base in [j for j in jobs if j[0]["exam_id"] == exam_id]:
+            ok = retry_problem(exam_id, problem, copy / "problems" / base.name, model=model, settings=settings,
+                               code=CODE_OFF, effort_fallback=effort_fallback, stamp=stamp)
+            print(f"  {exam_id} {problem['problem_id']}: {'answered' if ok else 'still unanswered'}", flush=True)
+        solution = ROOT / "data/prepared_solutions" / exam_id / "answers.json"
+        references = json.loads(solution.read_text(encoding="utf-8"))["answers"]
+        result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,
+                                    effort_fallback=effort_fallback, code_rounds=0, retry_failed=False)
+        kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
+        print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
+        report = grade_exam(result, solution, copy / "grades", judges=tuple(answer_judges),
+                            **{**JUDGE_DEFAULTS, "workers": args.judge_workers})
+        provenance = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
+        maximum = number(report["total_max_points"])
+        results["exams"][exam_id] = {
+            "copy": str(copy), "retried_utc": stamp, "unanswered_question_ids": provenance["unanswered_question_ids"],
+            "percentage_before": entry["percentage"], "percentage": report["percentage"],
+            "percentage_strict_before": entry.get("percentage_strict", entry["percentage"]),
+            "percentage_strict": strict_percentage(report, provenance["fallback_question_ids"], maximum)}
+        print(f"  {exam_id}: {entry['percentage']:.2f}% -> {report['percentage']:.2f}%", flush=True)
+    by_exam = {e["exam_id"]: e for e in summary["exams"]}
+    def score(key: str, new_key: str) -> float:
+        return sum(results["exams"].get(i, {}).get(new_key, by_exam[i].get(key, by_exam[i]["percentage"]))
+                   for i in by_exam) / len(by_exam)
+    results["corrected_score_percent"] = score("percentage", "percentage")
+    results["corrected_score_strict_percent"] = score("percentage_strict", "percentage_strict")
+    root.mkdir(parents=True, exist_ok=True)
+    common.save_json(results_path, results)
+    print(f"{model}: {results['batch_score_percent']:.2f}% -> corrected {results['corrected_score_percent']:.2f}% "
+          f"(strict {results['corrected_score_strict_percent']:.2f}%); {results_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

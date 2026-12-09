@@ -72,7 +72,8 @@ def add_code_stats(summary: dict) -> None:
 def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), code_rounds: int = DEFAULT_ROUNDS,
               exec_timeout: float = sandbox.DEFAULT_TIMEOUT, backend: str = "auto", judge_set: str = "all",
               dry_run: bool = False, resume: Path | None = None, answer_workers: int = 4, exam_workers: int = 1,
-              input_mode: str = "pages", effort_fallback: bool = True, grade: bool = True) -> dict:
+              input_mode: str = "pages", effort_fallback: bool = True, grade: bool = True,
+              retry_failed: bool = True) -> dict:
     if answer_workers < 1 or exam_workers < 1 or code_rounds < 0 or input_mode not in answer.INPUT_MODES:
         raise ValueError("Invalid worker count, code rounds or input mode")
     require_known(model) if input_mode == "text" else require_multimodal(model)
@@ -154,7 +155,8 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), co
                 references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
                 result = answer.answer_exam(folder, references, run_dir, model=model, settings=settings,
                                             workers=answer_workers, mode=input_mode, effort_fallback=effort_fallback,
-                                            code_rounds=code_rounds, exec_timeout=exec_timeout, backend=backend)
+                                            code_rounds=code_rounds, exec_timeout=exec_timeout, backend=backend,
+                                            retry_failed=retry_failed)
                 answered = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
                 entry.update(answers_path=str(result.resolve()), answers_sha256=common.digest(result),
                              failed_problems=answered["failed_problems"],
