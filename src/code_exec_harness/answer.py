@@ -26,10 +26,12 @@ carry the dataset's IDs.
 
 Failures: rate limits and server errors are retried after waits. A time or token limit (the
 endpoint's ~900 s cut-off, our time budget, or output cut at max_tokens) is retried once at
-reasoning effort low when the model has an effort control (models.lower_effort), or with thinking off
-when it has none but runs with thinking on (Gemma 4; fallback_settings, v5); if that also hits a limit,
-the problem is left unanswered. A stream that CSCS-Inference drops at its ~300 s cut-off counts as a
-time limit (STREAM_CUTOFF_SECONDS, v5); before v5 only drops after max_seconds / 2 did. Models without an effort control, and format or transport
+reasoning effort low when the model has an effort control (models.lower_effort); if that also hits
+a limit, the problem is left unanswered. A stream that CSCS-Inference drops at its ~300 s cut-off counts
+as a time limit (STREAM_CUTOFF_SECONDS, v5); before v5 only drops after max_seconds / 2 did. A model
+without an effort control that runs with thinking on (Gemma 4) gets, once all its attempts have failed for
+any reason, up to MAX_ATTEMPTS more with thinking off (thinking_off_fill, v5): the baseline's
+fill_unanswered.py --thinking-off, done within the run. Models without an effort control, and format or transport
 failures, get up to MAX_ATTEMPTS attempts. An unanswered problem scores 0 (the judges award 0 for its
 parts) and is recorded. Every problem records the effort that produced its answer, its answer time
 and its total time, so a batch can report the fallback rate and a strict score without fallbacks.
@@ -110,8 +112,9 @@ MAX_ATTEMPTS = 3
 # Seconds, for HTTP 429 and 5xx, each varied by +-25 %; not counted as attempts (see eval.TRANSIENT_WAITS).
 TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
 POLICY = {"version": 3, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
-          "time_limit": "one retry at reasoning effort low when the model has an effort control; without one, "
-                        "thinking on -> one retry with thinking off (v5); else attempts",
+          "time_limit": "one retry at reasoning effort low when the model has an effort control, else attempts",
+          "unanswered_fill": "no effort control + thinking on: after the last attempt, up to max_attempts more "
+                             "with thinking off, recorded as a fallback (v5)",
           "failed_problem": "left unanswered; the judges award 0 for its parts",
           "pages_input": "front matter (every page before the first problem's first page) + the problem's pages"
                          " + a formula appendix printed after the problems (APPENDIX_PAGES)"}
@@ -244,13 +247,17 @@ def code_runs(attempt: Path) -> int | None:
         return None
 
 
-def fallback_settings(model: str, settings: Settings) -> Settings | None:
-    """Reasoning effort low (models.lower_effort); for a model without an effort control that runs with
-    thinking on, thinking off (as baseline fill_unanswered.py --thinking-off, but within the run)."""
-    low = lower_effort(model, settings)
-    if low or MODEL_KINDS[model] in LOW_EFFORT_KINDS or settings.thinking != "on":
-        return low
+def thinking_off_fill(model: str, settings: Settings) -> Settings | None:
+    """Thinking off, for a model without an effort control that runs with thinking on: used once all its
+    attempts have failed (as baseline fill_unanswered.py --thinking-off, but within the run)."""
+    if MODEL_KINDS[model] in LOW_EFFORT_KINDS or settings.thinking != "on":
+        return None
     return replace(settings, thinking="off")
+
+
+def fallback_settings(model: str, settings: Settings) -> Settings | None:
+    """The settings a problem may fall back to (recorded in the batch fingerprint)."""
+    return lower_effort(model, settings) or thinking_off_fill(model, settings)
 
 
 def stream_cutoff(model: str) -> float | None:
@@ -298,7 +305,8 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
     chosen = [pages[n - 1] for n in shown]
     labels = [f"Exam page {n}/{len(pages)}" for n in shown]
     prompt, waits, failures, attempts = problem_prompt(problem, mode, code_rounds, exec_timeout), list(TRANSIENT_WAITS), 0, []
-    fallback = fallback_settings(model, settings) if effort_fallback else None
+    fallback = lower_effort(model, settings) if effort_fallback else None
+    fill = thinking_off_fill(model, settings) if effort_fallback else None
     current, fell_back, started = settings, None, time.monotonic()
     def outcome(status: str, **extra) -> dict:
         record = {"status": status, "effort": current.record(model)["effective_reasoning"],
@@ -332,9 +340,7 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
                 fell_back = {"from_effort": current.record(model)["effective_reasoning"],
                              "error_type": type(exc).__name__, "attempt": str(attempt)}
                 current = fallback
-                to = "thinking off" if fallback.thinking == "off" and settings.thinking != "off" else "reasoning effort low"
-                fell_back["to"] = to
-                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying with {to}", flush=True)
+                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying at reasoning effort low", flush=True)
                 continue
             # A connection that fails or drops quickly never reached the model (endpoint outage,
             # 2026-11-08 13:00: every run lost problems in seconds): wait like a rate limit instead
@@ -347,6 +353,14 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
                 continue
             failures += 1
             if failures >= MAX_ATTEMPTS or not (isinstance(exc, (ValueError, ValidationError)) or retryable_api_error(exc)):
+                if fill and not fell_back:
+                    fell_back = {"from_effort": current.record(model)["effective_reasoning"],
+                                 "error_type": type(exc).__name__, "attempt": str(attempt), "to": "thinking off",
+                                 "reason": "unanswered with thinking on; thinking-off fill within the run (v5)"}
+                    current, failures = fill, 0
+                    print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; unanswered with thinking on, "
+                          f"retrying with thinking off", flush=True)
+                    continue
                 print(f"  Problem {problem['problem_id']}: failed ({type(exc).__name__}); left unanswered", flush=True)
                 return outcome("failed", error_type=type(exc).__name__)
             print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; attempt {failures + 1}/{MAX_ATTEMPTS}", flush=True)
@@ -362,8 +376,9 @@ def code_exec_record(code_rounds: int, exec_timeout: float, backend: str = "auto
             # v2 (2026-12-07): no-numpy line in CODE_NOTE; control characters in strings tolerated (converse.parse_answers)
             # v3 (2026-12-07): rate limits / 5xx on later turns are waited out within the conversation (converse.TURN_WAITS)
             # v4 (2026-12-07): an unusable final reply gets one JSON repair turn with the JSON response format (converse.REPAIR_TURN)
-            # v5 (2026-12-09): CSCS ~300 s stream drops count as time limits; no effort control + thinking on -> thinking-off fallback
-            "harness_version": 5, "time_limit_fallback": "effort_low_or_thinking_off", "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx",
+            # v5 (2026-12-09): CSCS ~300 s stream drops count as time limits; no effort control + thinking on ->
+            #                  a thinking-off fill after the last failed attempt
+            "harness_version": 5, "unanswered_fill": "thinking_off_without_effort_control", "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx",
             "repair_turn": "json_response_format"}
 
 

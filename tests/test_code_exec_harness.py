@@ -250,10 +250,41 @@ class FallbackTests(unittest.TestCase):
     GEMMA, GLM = "CSCS-Inference/google/gemma-4-31B-it", "RCP-AIaaS/zai-org/GLM-5.3-Flash"
     DROP = ValueError("Incomplete response: finish_reason=None; raw output preserved")
 
-    def test_thinking_off_fallback_only_without_effort_control(self):
-        self.assertEqual(answer.fallback_settings(self.GEMMA, Settings(thinking="on")).thinking, "off")
-        self.assertIsNone(answer.fallback_settings(self.GEMMA, Settings()))
+    def test_thinking_off_fill_only_without_effort_control(self):
+        self.assertEqual(answer.thinking_off_fill(self.GEMMA, Settings(thinking="on")).thinking, "off")
+        self.assertIsNone(answer.thinking_off_fill(self.GEMMA, Settings()))
+        self.assertIsNone(answer.thinking_off_fill(self.GLM, Settings()))
         self.assertEqual(answer.fallback_settings(self.GLM, Settings()).reasoning_effort, "low")
+
+    def answer_with(self, outcomes):
+        """answer_problem for Gemma (thinking on) with converse replaced: each call takes the next outcome."""
+        calls, problem = [], {"problem_id": "P", "pages": [1], "question_ids": ["1a"]}
+        def fake_converse(folder, pages, attempt, *, settings, **kw):
+            calls.append(settings.thinking)
+            attempt.mkdir(parents=True)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            (attempt / "answers.json").write_text(json.dumps({"answers": []}))
+            (attempt / "provenance.json").write_text(json.dumps({"status": "completed", "conversation_seconds": 1}))
+            return attempt / "answers.json"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(answer, "converse", fake_converse), \
+                patch.object(answer, "exam_pages", lambda folder: [Path("p1.png")]), \
+                patch.object(answer, "problem_validator", lambda p: (lambda a: None)), \
+                patch.object(answer, "problem_prompt", lambda *a, **k: "prompt"), contextlib.redirect_stdout(io.StringIO()):
+            record = answer.answer_problem(Path(tmp), problem, Path(tmp) / "P", model=self.GEMMA,
+                                           settings=Settings(thinking="on"), code_rounds=4)
+        return record, calls
+
+    def test_fill_comes_only_after_all_thinking_on_attempts(self):
+        record, calls = self.answer_with([self.DROP, self.DROP, None])  # thinking-on answer on attempt 3
+        self.assertEqual(calls, ["on", "on", "on"])
+        self.assertEqual((record["status"], record["fallback"]), ("completed", None))
+        record, calls = self.answer_with([self.DROP] * 3 + [ValueError("bad"), None])
+        self.assertEqual(calls, ["on", "on", "on", "off", "off"])
+        self.assertEqual((record["status"], record["fallback"]["to"]), ("completed", "thinking off"))
+        record, calls = self.answer_with([self.DROP] * 6)
+        self.assertEqual((record["status"], len(calls)), ("failed", 6))
 
     def test_cscs_stream_cutoff_is_a_time_limit(self):
         self.assertTrue(answer.time_limited(self.DROP, 301, Settings(), self.GEMMA))
