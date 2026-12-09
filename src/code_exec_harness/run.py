@@ -84,7 +84,7 @@ def benchmark(manifest: Path, *, model: str, settings: Settings = Settings(), co
     fingerprint = {"mode": "code_exec_harness_v1", "answering": "per_problem", "input": input_mode, "model": model,
                    "code_exec": code_exec, "recovery_policy": answer.POLICY,
                    "fallback_settings": (lambda s: s and s.record(model))(
-                       lower_effort(model, settings) if effort_fallback else None),
+                       answer.fallback_settings(model, settings) if effort_fallback else None),
                    "settings": settings.record(model), "manifest_ids": ids,
                    "prompt_sha256": common.object_hash(answer.prompt_template(input_mode)),
                    "schema_sha256": common.object_hash(ANSWER_SCHEMA), "exams": snapshots,

@@ -26,8 +26,10 @@ carry the dataset's IDs.
 
 Failures: rate limits and server errors are retried after waits. A time or token limit (the
 endpoint's ~900 s cut-off, our time budget, or output cut at max_tokens) is retried once at
-reasoning effort low when the model has an effort control (models.lower_effort); if that also hits
-a limit, the problem is left unanswered. Models without an effort control, and format or transport
+reasoning effort low when the model has an effort control (models.lower_effort), or with thinking off
+when it has none but runs with thinking on (Gemma 4; fallback_settings, v5); if that also hits a limit,
+the problem is left unanswered. A stream that CSCS-Inference drops at its ~300 s cut-off counts as a
+time limit (STREAM_CUTOFF_SECONDS, v5); before v5 only drops after max_seconds / 2 did. Models without an effort control, and format or transport
 failures, get up to MAX_ATTEMPTS attempts. An unanswered problem scores 0 (the judges award 0 for its
 parts) and is recorded. Every problem records the effort that produced its answer, its answer time
 and its total time, so a batch can report the fallback rate and a strict score without fallbacks.
@@ -50,7 +52,8 @@ from jsonschema import ValidationError
 
 from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.baseline_png_harness import ANSWER_SCHEMA, exam_pages, validate_answers, write_json
-from baseline_multimodal_harness.models import Settings, lower_effort
+from dataclasses import replace
+from baseline_multimodal_harness.models import LOW_EFFORT_KINDS, MODEL_KINDS, Settings, lower_effort
 from baseline_multimodal_harness.recovery import retryable_api_error
 
 from code_exec_harness import sandbox
@@ -107,7 +110,8 @@ MAX_ATTEMPTS = 3
 # Seconds, for HTTP 429 and 5xx, each varied by +-25 %; not counted as attempts (see eval.TRANSIENT_WAITS).
 TRANSIENT_WAITS = (30, 60, 120, 240, 300, 300, 300, 300)
 POLICY = {"version": 3, "max_attempts": MAX_ATTEMPTS, "transient_waits": list(TRANSIENT_WAITS),
-          "time_limit": "one retry at reasoning effort low when the model has an effort control, else attempts",
+          "time_limit": "one retry at reasoning effort low when the model has an effort control; without one, "
+                        "thinking on -> one retry with thinking off (v5); else attempts",
           "failed_problem": "left unanswered; the judges award 0 for its parts",
           "pages_input": "front matter (every page before the first problem's first page) + the problem's pages"
                          " + a formula appendix printed after the problems (APPENDIX_PAGES)"}
@@ -120,6 +124,10 @@ APPENDIX_PAGES = {"PhysikII/o5o8kxpx": [15, 16, 17], "PhysikII/mryagt1e": [12, 1
 # schemes and the grade scale (the exam is pages 1-5). Applied per problem and to whole-exam requests.
 EXCLUDED_PAGES = {"MathematischeMethodenderPhysikI/ui0tqriu": frozenset(range(6, 24))}
 POLICY["excluded_pages"] = {k: sorted(v) for k, v in EXCLUDED_PAGES.items()}
+# Providers that drop a stream at a fixed cut-off (no finish reason). A drop after 80 % of it is that
+# cut-off, a time limit. Gemma 4 31B on benchmark v2 code-on (2026-12-08): 239 of 240 such failures at 300-345 s.
+STREAM_CUTOFF_SECONDS = {"CSCS-Inference/": 300}
+POLICY["stream_cutoff_seconds"] = STREAM_CUTOFF_SECONDS
 
 
 def model_pages(exam_id: str, pages: list[Path]) -> list[Path]:
@@ -236,7 +244,20 @@ def code_runs(attempt: Path) -> int | None:
         return None
 
 
-def time_limited(exc: Exception, elapsed: float | None, settings: Settings) -> bool:
+def fallback_settings(model: str, settings: Settings) -> Settings | None:
+    """Reasoning effort low (models.lower_effort); for a model without an effort control that runs with
+    thinking on, thinking off (as baseline fill_unanswered.py --thinking-off, but within the run)."""
+    low = lower_effort(model, settings)
+    if low or MODEL_KINDS[model] in LOW_EFFORT_KINDS or settings.thinking != "on":
+        return low
+    return replace(settings, thinking="off")
+
+
+def stream_cutoff(model: str) -> float | None:
+    return next((v for k, v in STREAM_CUTOFF_SECONDS.items() if model.startswith(k)), None)
+
+
+def time_limited(exc: Exception, elapsed: float | None, settings: Settings, model: str = "") -> bool:
     """The endpoint cut-off, our time budget, or output cut at max_tokens; not invalid content."""
     if isinstance(exc, TimeoutError):
         return True
@@ -246,7 +267,9 @@ def time_limited(exc: Exception, elapsed: float | None, settings: Settings) -> b
     # closed without a finish reason; a quick one (a request queued or dropped under load) is transport.
     dropped = type(exc).__name__ in {"APIConnectionError", "APITimeoutError"} or (
         isinstance(exc, ValueError) and "finish_reason=None" in str(exc))
-    return dropped and (elapsed or 0) >= settings.max_seconds / 2
+    cutoff = stream_cutoff(model)
+    threshold = min(settings.max_seconds / 2, 0.8 * cutoff) if cutoff else settings.max_seconds / 2
+    return dropped and (elapsed or 0) >= threshold
 
 
 def completed_attempt(base: Path, validate) -> Path | None:
@@ -275,7 +298,7 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
     chosen = [pages[n - 1] for n in shown]
     labels = [f"Exam page {n}/{len(pages)}" for n in shown]
     prompt, waits, failures, attempts = problem_prompt(problem, mode, code_rounds, exec_timeout), list(TRANSIENT_WAITS), 0, []
-    fallback = lower_effort(model, settings) if effort_fallback else None
+    fallback = fallback_settings(model, settings) if effort_fallback else None
     current, fell_back, started = settings, None, time.monotonic()
     def outcome(status: str, **extra) -> dict:
         record = {"status": status, "effort": current.record(model)["effective_reasoning"],
@@ -302,14 +325,16 @@ def answer_problem(folder: Path, problem: dict, base: Path, *, model: str, setti
                 print(f"  Problem {problem['problem_id']}: HTTP {status}; retrying in {wait} s", flush=True)
                 time.sleep(wait)
                 continue
-            if fallback and time_limited(exc, attempt_seconds(attempt), current):
+            if fallback and time_limited(exc, attempt_seconds(attempt), current, model):
                 if fell_back:
                     print(f"  Problem {problem['problem_id']}: {type(exc).__name__} at low effort; left unanswered", flush=True)
                     return outcome("failed", error_type=type(exc).__name__)
                 fell_back = {"from_effort": current.record(model)["effective_reasoning"],
                              "error_type": type(exc).__name__, "attempt": str(attempt)}
                 current = fallback
-                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying at reasoning effort low", flush=True)
+                to = "thinking off" if fallback.thinking == "off" and settings.thinking != "off" else "reasoning effort low"
+                fell_back["to"] = to
+                print(f"  Problem {problem['problem_id']}: {type(exc).__name__}; retrying with {to}", flush=True)
                 continue
             # A connection that fails or drops quickly never reached the model (endpoint outage,
             # 2026-11-08 13:00: every run lost problems in seconds): wait like a rate limit instead
@@ -337,7 +362,8 @@ def code_exec_record(code_rounds: int, exec_timeout: float, backend: str = "auto
             # v2 (2026-12-07): no-numpy line in CODE_NOTE; control characters in strings tolerated (converse.parse_answers)
             # v3 (2026-12-07): rate limits / 5xx on later turns are waited out within the conversation (converse.TURN_WAITS)
             # v4 (2026-12-07): an unusable final reply gets one JSON repair turn with the JSON response format (converse.REPAIR_TURN)
-            "harness_version": 4, "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx",
+            # v5 (2026-12-09): CSCS ~300 s stream drops count as time limits; no effort control + thinking on -> thinking-off fallback
+            "harness_version": 5, "time_limit_fallback": "effort_low_or_thinking_off", "json_control_characters": "tolerated", "turn_retries": "rate_limit_and_5xx",
             "repair_turn": "json_response_format"}
 
 

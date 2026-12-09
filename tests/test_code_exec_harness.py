@@ -244,3 +244,19 @@ class PromptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackTests(unittest.TestCase):
+    GEMMA, GLM = "CSCS-Inference/google/gemma-4-31B-it", "RCP-AIaaS/zai-org/GLM-5.3-Flash"
+    DROP = ValueError("Incomplete response: finish_reason=None; raw output preserved")
+
+    def test_thinking_off_fallback_only_without_effort_control(self):
+        self.assertEqual(answer.fallback_settings(self.GEMMA, Settings(thinking="on")).thinking, "off")
+        self.assertIsNone(answer.fallback_settings(self.GEMMA, Settings()))
+        self.assertEqual(answer.fallback_settings(self.GLM, Settings()).reasoning_effort, "low")
+
+    def test_cscs_stream_cutoff_is_a_time_limit(self):
+        self.assertTrue(answer.time_limited(self.DROP, 301, Settings(), self.GEMMA))
+        self.assertFalse(answer.time_limited(self.DROP, 100, Settings(), self.GEMMA))
+        self.assertFalse(answer.time_limited(self.DROP, 301, Settings(), self.GLM))  # 450 s elsewhere
+        self.assertTrue(answer.time_limited(self.DROP, 460, Settings(), self.GLM))

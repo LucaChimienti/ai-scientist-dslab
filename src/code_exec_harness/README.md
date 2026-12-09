@@ -61,6 +61,27 @@ Version 4 adds a JSON repair turn to `--code-exec on`. Off is unchanged.
 - **Record:** `repair_turn` in the attempt's `provenance.json`. The run fingerprint records
   `harness_version: 4`.
 
+## Version 5 (2026-12-09)
+Version 5 changes the time-limit fallback. It applies to code on and code off.
+
+- **CSCS stream cut-off:** a stream that CSCS-Inference drops without a finish reason after 240 s or more
+  (80 % of its ~300 s cut-off) counts as a time limit (`answer.STREAM_CUTOFF_SECONDS`).
+  - Before, only drops after `max_seconds / 2` (450 s) did. CSCS drops were therefore counted as format
+    failures, and all 3 attempts were used up.
+  - In the version-4 benchmark-v2 Gemma run, 239 of its 240 dropped streams ended at 300–345 s.
+- **Thinking-off fallback:** a model without an effort control that runs with thinking on (Gemma 4) is
+  asked once more with thinking off after a time limit (`answer.fallback_settings`).
+  - Before, it had no fallback, and its unanswered problems were filled afterwards with
+    `fill_unanswered.py --thinking-off` (baseline) or `retry_unanswered.py --thinking-off` (here).
+  - Models with an effort control still fall back to reasoning effort low. Models without thinking get no
+    fallback.
+- **Record:** the fallback is recorded on the problem (`fallback.to: "thinking off"`), and the strict score
+  counts it as 0, like any fallback. The fingerprint records `harness_version: 5` and Gemma's
+  `fallback_settings`, so version-4 Gemma batches cannot be resumed with version 5.
+- **Code off:** for Gemma, code off no longer equals the baseline harness, which had no in-run fallback.
+  Other models are unaffected: the CSCS rule only matters for CSCS models, and only Gemma lacks an effort
+  control while thinking.
+
 ## Retrying unanswered problems (`retry_unanswered.py`)
 A problem whose attempts all failed is unanswered and scores 0. `retry_unanswered.py --batch <batch>` handles
 these for a batch that has stopped:
