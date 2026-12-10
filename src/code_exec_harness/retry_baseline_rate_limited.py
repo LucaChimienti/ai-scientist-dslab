@@ -16,6 +16,7 @@ baseline's batches and outputs are frozen, so this script works on copies:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shutil
@@ -43,7 +44,9 @@ CODE_OFF = {"rounds": 0, "exec_timeout": 20.0, "backend": "auto"}
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--batch", type=Path, required=True, help="Baseline batch folder (contains summary.json)")
-    parser.add_argument("--error", default="RateLimitError")
+    parser.add_argument("--error", default="RateLimitError",
+                        help="Retry problems that failed (or were filled with thinking off) with this error; ANY = all")
+    parser.add_argument("--workers", type=int, default=1, help="Problems answered at a time")
     parser.add_argument("--judge-workers", type=int, default=2, help="Judge requests at a time per judge")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -57,7 +60,7 @@ def main() -> int:
     settings = Settings(**{k: fp["settings"][k] for k in Settings.__dataclass_fields__})
     effort_fallback = bool(fp.get("fallback_settings"))
     jobs = [(e, p, base) for e in summary["exams"] if e.get("answer_dir")
-            for p, base in by_error(Path(e["answer_dir"]), e["exam_id"], args.error)]
+            for p, base in by_error(Path(e["answer_dir"]), e["exam_id"], None if args.error == "ANY" else args.error)]
     print(f"{model}: {len(jobs)} problems lost to {args.error} in {len({e['exam_id'] for e, _, _ in jobs})} exams "
           f"(batch score {summary['benchmark_score_percent']:.2f})")
     for e, p, _ in jobs:
@@ -65,24 +68,34 @@ def main() -> int:
     if args.dry_run or not jobs:
         return 0
 
-    root = OUT / model_slug(model)
+    root = (OUT if args.error == "RateLimitError" else OUT.with_name(f"baseline_retries_{args.error}")) / model_slug(model)
     stamp = common.run_id()
     results_path = root / "summary.json"
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {
         "model": model, "source_batch": str(args.batch.resolve()), "error": args.error,
         "batch_score_percent": summary["benchmark_score_percent"],
         "batch_score_strict_percent": summary.get("benchmark_score_strict_percent"), "exams": {}}
+    copies = {}
     for exam_id in sorted({e["exam_id"] for e, _, _ in jobs}):
+        source = Path(next(e for e in summary["exams"] if e["exam_id"] == exam_id)["answer_dir"])
+        copies[exam_id] = root / exam_id / source.name
+        if not copies[exam_id].exists():
+            shutil.copytree(source, copies[exam_id])
+
+    def retry(job) -> bool:
+        entry, problem, base = job
+        ok = retry_problem(entry["exam_id"], problem, copies[entry["exam_id"]] / "problems" / base.name, model=model,
+                           settings=settings, code=CODE_OFF, effort_fallback=effort_fallback, stamp=stamp)
+        print(f"  {entry['exam_id']} {problem['problem_id']}: {'answered' if ok else 'not answered (kept as before)'}", flush=True)
+        return ok
+
+    with ThreadPoolExecutor(max(1, args.workers)) as pool:
+        outcomes = list(pool.map(retry, jobs))
+    print(f"Answered {sum(outcomes)}/{len(outcomes)} with the batch's settings", flush=True)
+    for exam_id in sorted(copies):
         entry = next(e for e in summary["exams"] if e["exam_id"] == exam_id)
-        source = Path(entry["answer_dir"])
-        copy = root / exam_id / source.name
-        if not copy.exists():
-            shutil.copytree(source, copy)
+        copy = copies[exam_id]
         folder = ROOT / "data/items" / exam_id
-        for _, problem, base in [j for j in jobs if j[0]["exam_id"] == exam_id]:
-            ok = retry_problem(exam_id, problem, copy / "problems" / base.name, model=model, settings=settings,
-                               code=CODE_OFF, effort_fallback=effort_fallback, stamp=stamp)
-            print(f"  {exam_id} {problem['problem_id']}: {'answered' if ok else 'still unanswered'}", flush=True)
         solution = ROOT / "data/prepared_solutions" / exam_id / "answers.json"
         references = json.loads(solution.read_text(encoding="utf-8"))["answers"]
         result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,

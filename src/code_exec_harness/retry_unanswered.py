@@ -56,9 +56,10 @@ def unanswered(run_dir: Path, exam_id: str) -> list[tuple[dict, Path]]:
             and not answer.completed_attempt(run_dir / "problems" / n, answer.problem_validator(p))]
 
 
-def by_error(run_dir: Path, exam_id: str, error: str) -> list[tuple[dict, Path]]:
+def by_error(run_dir: Path, exam_id: str, error: str | None) -> list[tuple[dict, Path]]:
     """Problems that failed with `error` (e.g. RateLimitError: never answered by the model), including those
-    filled afterwards with thinking off: they get a normal retry, and the fill is replaced if it succeeds."""
+    filled afterwards with thinking off: they get a normal retry, and the fill is replaced if it succeeds.
+    error=None: every failed or filled problem, whatever the error."""
     references = json.loads((ROOT / "data/prepared_solutions" / exam_id / "answers.json").read_text(encoding="utf-8"))["answers"]
     page_map, names = answer.exam_problems(ROOT / "data/items" / exam_id, references, "pages")
     out = []
@@ -68,8 +69,8 @@ def by_error(run_dir: Path, exam_id: str, error: str) -> list[tuple[dict, Path]]
         except (OSError, ValueError):
             continue
         filled = record.get("status") == "completed" and (record.get("fallback") or {}).get("to") == "thinking off"
-        if (record.get("status") == "failed" and record.get("error_type") == error) or (
-                filled and record["fallback"].get("error_type") == error):
+        if (record.get("status") == "failed" and error in (None, record.get("error_type"))) or (
+                filled and error in (None, record["fallback"].get("error_type"))):
             out.append((p, run_dir / "problems" / n))
     return out
 
