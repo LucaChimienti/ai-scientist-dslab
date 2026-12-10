@@ -101,6 +101,36 @@ How it is recorded:
 
 Use `--dry-run` to list the problems without answering.
 
+## Final results, benchmark v2 (40 exams, three judges), 2026-12-10
+Code on is version 4 (some early problems are v3), at each model's baseline settings. Both conditions are
+corrected for problems lost to rate limits:
+- Code on was retried with `retry_unanswered.py --only-error RateLimitError`.
+- Code off was retried on copies with `retry_baseline_rate_limited.py`, written to
+  `data/code_exec_harness/baseline_rate_limit_retries/`. That retry changed no baseline score: Kimi and GLM
+  answered their problem wrongly, and Mistral's failed the answer check.
+
+Gemma's code-on run was filled with thinking off afterwards, like its baseline (`--thinking-off`). Its strict
+score leaves those fills out in both conditions.
+
+| model | code on | code off (v2 baseline) | diff | strict on / off | unanswered problems on / off | problems with code |
+|---|---|---|---|---|---|---|
+| Kimi K3.1 Pro | 95.34 | 95.33 | +0.0 | 94.45 / 94.67 | 0 / 1 | 28 / 303 |
+| GLM 5.3 Flash | 92.11 | 91.52 | +0.6 | 90.18 / 90.84 | 2 / 5 | 182 / 303 |
+| Qwen 3.8 27B | 91.71 | 92.37 | −0.7 | 90.42 / 91.00 | 3 / 3 | 119 / 303 |
+| DeepSeek V4.1 Flash | 87.89 | 91.81 | −3.9 | 76.10 / 78.54 | 15 / 5 | 22 / 303 |
+| Gemma 4 31B | 80.94 | 66.74 | +14.2 | 71.64 / 48.35 | 5 / 26 | 1 / 303 |
+| Mistral Small 3.2 | 31.06 | 35.46 | −4.4 | 31.06 / 35.46 | 12 / 17 | 117 / 303 |
+
+How to read it:
+- **Kimi, GLM, Qwen:** within ±0.7, which is within single-run noise. Kimi's earlier −0.6 was one problem lost
+  to rate limits (QuantenmechanikI/23uzk6ju A), and it is gone after the retry.
+- **DeepSeek:** −3.9. It barely runs code (7 % of problems), but leaves 15 problems unanswered against 5,
+  mostly by hitting its token limit even at low effort.
+- **Gemma:** +14.2. This is not a code effect: Gemma ran code once. The CSCS endpoint produced tokens about
+  1.5× faster than during the baseline (2026-11), so far fewer streams were cut off at ~300 s.
+- **Mistral:** −4.4, with fewer unanswered problems, so the loss comes from wrong answers. This matches the
+  validation set (−6.0): a weak model that runs code often (39 %) gets worse.
+
 ## Model-written code with preloaded helpers
 The model writes free Python. `helpers.py` preloads these names into every run, and the prompt lists them:
 
