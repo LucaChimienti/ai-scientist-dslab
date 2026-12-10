@@ -26,8 +26,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swissai import ROOT
+from meta_harness import mode
 
-CANDIDATES = Path(__file__).resolve().parent / "candidates"
+CANDIDATES = mode.CANDIDATES  # pages: candidates/; text: candidates_text/ (mode.py)
 SEARCH_SET = ROOT / "data/prepared_solutions/validation_set_v1.txt"
 ALLOWED_IMPORTS = {"__future__", "json", "re", "math", "statistics", "string", "textwrap", "itertools", "functools",
                    "collections", "dataclasses", "typing", "random", "time", "unicodedata", "fractions", "decimal",

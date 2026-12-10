@@ -26,11 +26,13 @@ from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.output_paths import model_slug
 from baseline_multimodal_harness.run_benchmark import preflight
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES
-from meta_harness import api, lint, runner
+from meta_harness import api, lint, mode, runner
 
 HELDOUT = ROOT / "data/prepared_solutions/benchmark_v2.txt"
-OUT = ROOT / "data/benchmark_sets/benchmark_v2_meta_harness"
+OUT = mode.HELDOUT_OUT  # pages: benchmark_v2_meta_harness; text: benchmark_v2_meta_harness_text (mode.py)
 HELDOUT_MODELS = ()  # never part of the search; weak models only. To be chosen by the user (2026-11-28)
+if mode.TEXT:  # text setup (user, 2026-12-05): Gemma 4 31B is the held-out model
+    HELDOUT_MODELS = (api.GEMMA,)
 
 
 def main() -> int:

@@ -31,6 +31,9 @@
 #   CLAUDE_MODEL=...     model for the proposer (default: your Claude Code default)
 #   MAX_TURNS=80         turn limit for one proposer run
 #   PROPOSER=kimi        kimi (default: open model, proposer.py) or claude (Claude Code CLI)
+#   META_HARNESS_MODE=text  the text search (mode.py): candidates_text/, data/meta_harness_text/, targets Apertus 1.5
+#                        70B (no thinking) and Mistral; Kimi proposer only (traces hold judge feedback on the rubric)
+#   PY=path              Python interpreter (default .venv/bin/python)
 #   CLAUDE_BIN=path      PROPOSER=claude only: Claude Code binary (default: `claude` on PATH, else the newest VS
 #                        Code extension binary)
 # ANTHROPIC_API_KEY must be unset: with it, Claude Code bills that API key instead of your subscription
@@ -39,14 +42,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 ITERATIONS="${1:-3}"
-MODELS="${MODELS:-CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506}"
+export META_HARNESS_MODE="${META_HARNESS_MODE:-pages}"
+if [[ "$META_HARNESS_MODE" == text ]]; then
+  BASE=data/meta_harness_text; CANDIDATE_DIR=src/meta_harness/candidates_text
+  DEFAULT_MODELS="CSCS-Inference/swiss-ai/Apertus-v1.5-70B RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+else
+  BASE=data/meta_harness; CANDIDATE_DIR=src/meta_harness/candidates
+  DEFAULT_MODELS="CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+fi
+MODELS="${MODELS:-$DEFAULT_MODELS}"
 # Earlier candidates screened on every target at start (reused when done), so the proposer sees how they do
 # on a target added later (Mistral, 2026-11-28).
 BOOTSTRAP_SCREEN="${BOOTSTRAP_SCREEN:-}"
 MARGIN="${MARGIN:-2.0}"
 MAX_TURNS="${MAX_TURNS:-80}"
-BASE=data/meta_harness
-PY=.venv/bin/python
+PY="${PY:-.venv/bin/python}"
 export PYTHONPATH=src
 
 PROPOSER="${PROPOSER:-kimi}"
@@ -62,6 +72,9 @@ elif [[ "$PROPOSER" == kimi ]]; then
 else
   echo "PROPOSER must be kimi or claude" >&2; exit 1
 fi
+if [[ "$PROPOSER" == claude && "$META_HARNESS_MODE" == text ]]; then
+  echo "The text search uses the open-model proposer only (PROPOSER=kimi)." >&2; exit 1
+fi
 if [[ "$PROPOSER" == claude && -n "${ANTHROPIC_API_KEY:-}" && "${ALLOW_API_KEY:-0}" != 1 ]]; then
   echo "ANTHROPIC_API_KEY is set: Claude Code would bill it instead of your subscription. Unset it (or ALLOW_API_KEY=1)." >&2
   exit 1
@@ -75,7 +88,7 @@ echo "== loop start $(date -u +%FT%TZ): $ITERATIONS iterations; proposer $PROPOS
 # phase, iteration, and the PIDs of the runner or proposer processes working right now.
 STATE="$BASE/loop_state.json"
 LOOP_STARTED="$(date -u +%FT%TZ)"
-LOOP_PGID="$(ps -o pgid= -p $$ | tr -d ' ')"
+LOOP_PGID="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ' || true)"; [[ "$LOOP_PGID" =~ ^[0-9]+$ ]] || LOOP_PGID=0  # 0: no ps -o (Windows Git Bash)
 LOOP_LOG="$(readlink -f /proc/$$/fd/1 2>/dev/null || echo unknown)"
 PHASE=starting; ITER=""
 state() {  # state PHASE [CHILD_PIDS comma-separated]
@@ -111,6 +124,7 @@ evaluate_iteration() {
   local k="$1" dir="$BASE/iterations/$1" c cands=() promoted=()
   ITER="$k"
   while read -r c; do
+    c="${c%$'\r'}"  # Windows: candidates.txt written with CRLF (2026-12-05)
     [[ -z "$c" ]] && continue
     if $PY src/meta_harness/lint.py "$c" >/dev/null; then cands+=("$c"); else echo "  $c fails lint; dropped"; fi
   done < "$dir/candidates.txt"
@@ -178,7 +192,7 @@ for ((k = last + 1; remaining > 0; k++, remaining--)); do
 Goal: ONE common harness that improves every target model; the same code and settings run on all of them.
 Target models: $MODELS.
 Read data/meta_harness/frontier.md (start with the 'Common harness' table), data/meta_harness/history.jsonl and the traces and grades under data/meta_harness/runs/.
-Write 3 to 6 new candidates under src/meta_harness/candidates/, lint each with
+Write 3 to 6 new candidates under $CANDIDATE_DIR/, lint each with
 '.venv/bin/python src/meta_harness/lint.py <id>' until it passes, then write their IDs, one per line, to
 $dir/candidates.txt and record the iteration with
 '.venv/bin/python src/meta_harness/frontier.py log --iteration $k --candidates <ids> --note \"<diagnosis and what each candidate tests>\"'.

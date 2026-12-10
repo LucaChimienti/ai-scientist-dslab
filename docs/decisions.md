@@ -296,6 +296,58 @@ Format: date — decision / question — status.
     many). Settings: temperature 0, deployment default thinking, same for derivation and grading. Kimi
     rubrics for the 40 v2 exams derived 2026-11-22; v2 batches graded with gpt-oss are not resumable (judge
     fingerprint changed) and are not comparable with Kimi-judged scores.
+- 2026-12-10 — **Text meta-harness, Joan's method: c011 lifts Mistral +10.8 and Apertus +4.8 on v2** (Luca).
+  - Protocol (Luca, 2026-12-05): the text side redone with Joan's pages method (`src/meta_harness/`, f5b00ca),
+    not our strict Nov 28 design (branch `luca-meta-harness`, kept as a robustness check). Kimi K3.1 Pro
+    proposes candidates and is the only search judge; search set validation_set_v1 (12 exams, Joan's Kimi
+    rubrics); each candidate is screened on the first 4 exams and promoted to all 12 when its mean screen gain
+    over its parent exceeds 2 points and no model loses more than 2; seed c000 = the benchmark's text harness
+    (unit test: same prompt); every model starts at temperature 1.0. Text-specific choices: targets Apertus 1.5
+    70B **without thinking** (the thinking deployment does not reason on text, see below) and Mistral Small 3.2;
+    Gemma 4 31B held out for the test only; input = the benchmark's text mode (page map m5 with figure
+    descriptions); Kimi proposer only. Code: `META_HARNESS_MODE=text` (`mode.py`), `candidates_text/`,
+    `PROPOSER_TEXT.md`, workspace `data/meta_harness_text/`, held-out output
+    `data/benchmark_sets/benchmark_v2_meta_harness_text/`; pages mode unchanged.
+  - Windows fixes in `loop.sh`: the proposer's `candidates.txt` is written with CRLF, so candidate IDs carried a
+    trailing `\r` and were not found (stripped since 2026-12-05); Git Bash has no `ps -o pgid` (process group
+    0 then). `.gitattributes` keeps `*.sh` at LF on Windows checkouts.
+  - Search 2026-12-05 15:27Z to 2026-12-08 01:13Z. Endpoint load (429s, time limits) stretched iterations to
+    12–20 h, so Luca stopped the search after iteration 5 (2026-12-07; STOP file touched at the start of
+    iteration 6, whose 5 proposals c027–c031 were written but never evaluated). 26 candidates screened
+    (c001–c026); promoted: c002 (part by part), then c006/c007/c008/c010, then c011/c012/c015; iterations 4
+    and 5 promoted nothing. Winner rule: highest mean full gain over c000 (Apertus + Mistral, 12 exams):
+    **c011_plain_low_temp +8.36** (Apertus +4.6, Mistral +12.2), c012 +8.31, c006 +7.60, c015 +6.99, c007
+    +6.52. c011 = c006 (each part answered in its own call, earlier parts as context, free response as plain
+    text) at temperature 0.2, with per-part `max_tokens` caps (384 MC, 1200–5200 free response). Luca: test
+    only the winner against c000.
+  - Held-out test, benchmark v2 (40 exams, 1268 parts), judges DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 Pro;
+    c000 re-run in the same runner and time window (2026-12-08 01:29Z to 2026-12-09 22:26Z):
+
+    | model | c000 | c011 | lift | exams better | DeepSeek / GLM / Kimi | strict run 007 lift |
+    |---|---|---|---|---|---|---|
+    | Mistral Small 3.2 24B | 47.27 % | 58.10 % | **+10.83** | 38/40 | +10.1 / +10.9 / +11.5 | +7.39 |
+    | Apertus 1.5 70B | 25.25 % | 30.01 % | **+4.77** | 32/40 | +5.0 / +4.5 / +4.9 | +2.57 |
+    | Gemma 4 31B (held out) | 83.20 % | 47.61 % | **−35.59** | 0/40 | −36.7 / −35.2 / −34.9 | +2.83 |
+
+    Search objective (mean of Apertus and Mistral) +7.80, against +4.98 for the strict run's winner 007. Against
+    the older Nov 27 v2 text batches instead of the re-run c000: Mistral +9.1, Apertus +3.5 (the re-run c000
+    differs from those by −2.0 / −1.3 points, within run-to-run noise at temperature 1.0). Gemma collapses
+    because it thinks and its thinking tokens count against c011's caps: 1417 of 2017 calls ended at
+    `max_tokens` (0 of 422 for c000), 701 of 1268 parts unanswered (c000: 65, mostly from 51 time-limited calls).
+  - **Post-hoc control, outside the protocol** (Luca, 2026-12-08): `c900_c011_uncapped` = c011 with the caps
+    removed (nothing else changed), Gemma only, same exams and judges (2026-12-09 22:28Z to 2026-12-10 07:15Z):
+    **88.11 %**, +4.91 over c000 (25 exams better, 15 worse; DeepSeek +4.5, GLM +4.6, Kimi +5.7) and +40.5 over
+    c011 (40/40 better); 0 of 1282 calls cut, 8 time limits, 1 part unanswered. Most of the gain over c000 is
+    robustness: +25.0 on the 6 exams where c000 lost problems to time limits, +1.4 on the other 34. Reading: the
+    part-by-part harness also helps a strong thinking model a little, but c011's token caps (tuned on two
+    non-thinking models) make it unsafe for thinking models; a harness rule should budget answer tokens, not
+    total tokens. This control was chosen after seeing the test, so it is evidence about the cause, not a
+    second held-out result.
+  - Apertus thinking check (2026-12-09, probe, numbers only): with Joan's settings (thinking on, temperature 1.0,
+    no JSON grammar) the thinking deployment reasons on page images (12k reasoning characters, or a time limit
+    and the plain-Apertus fallback in 2 of 3 problems) but not on text (0 of 3; 1 of 325 calls in the v2 text
+    batch), so plain Apertus is the right text target. Joan's pages runs may contain many fallback answers
+    from plain Apertus; worth counting `target_fallback` calls there.
 
 ## Open questions (for Check-in #1, Oct 20)
 - ~~Rubric source~~ RESOLVED 2026-10-17: official Physik I solutions carry step-level point

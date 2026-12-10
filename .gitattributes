@@ -1,0 +1,2 @@
+# Shell scripts run under bash on every platform: keep LF line endings (Windows checkouts with autocrlf).
+*.sh text eol=lf

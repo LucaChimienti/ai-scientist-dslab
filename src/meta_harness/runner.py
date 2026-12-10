@@ -8,6 +8,8 @@ Default exams: data/prepared_solutions/validation_set_v1.txt (the search set). O
   data/meta_harness/runs/<candidate>/<model>/<exam>/problems/<p>/{calls/NNN_*/, trace.jsonl, problem.json}
   data/meta_harness/runs/<candidate>/<model>/<exam>/{answers.json, provenance.json, grades/evaluation.json}
   data/meta_harness/runs/<candidate>/<model>/score.json          per-exam records + aggregate
+META_HARNESS_MODE=text (mode.py): the same with src/meta_harness/candidates_text/, data/meta_harness_text/
+and the text input (per_problem.problem_text) instead of page images.
 Grading is the unchanged benchmark grader (eval.grade_exam, three judges, run_benchmark.JUDGE_DEFAULTS),
 so scores compare with the baseline batches. Reruns reuse finished problems and grades.
 """
@@ -39,14 +41,16 @@ from baseline_multimodal_harness.eval import grade_exam
 from baseline_multimodal_harness.models import KIMI, MODEL_KINDS, MULTIMODAL_MODELS, Settings
 from baseline_multimodal_harness.output_paths import model_slug
 from baseline_multimodal_harness.run_benchmark import JUDGE_DEFAULTS, preflight
-from meta_harness import api, lint
+from meta_harness import api, lint, mode
 
-CANDIDATES = Path(__file__).resolve().parent / "candidates"
-RUNS = ROOT / "data/meta_harness/runs"
+CANDIDATES = mode.CANDIDATES          # pages: candidates/; text: candidates_text/ (mode.py)
+RUNS = mode.BASE / "runs"             # pages: data/meta_harness/runs; text: data/meta_harness_text/runs
 SEARCH_SET = ROOT / "data/prepared_solutions/validation_set_v1.txt"
 # The search models (user, 2026-11-28): the two weak ones. Apertus thinks (time limits fall back to the
 # non-thinking version, api.THINKING_FALLBACK); Mistral has no thinking control. Gemma (iteration 1) is history.
 TARGETS = (api.APERTUS_THINKING, api.MISTRAL)
+if mode.TEXT:  # text setup (user, 2026-12-05): Apertus 1.5 70B without thinking, and Mistral
+    TARGETS = (api.APERTUS, api.MISTRAL)
 SETTINGS_FIELDS = set(Settings.__dataclass_fields__)
 # Problem requests in flight per judge per graded exam (JUDGE_DEFAULTS has 4). Parallelism only: grades
 # are the same. 4 with several exams grading flooded the shared ~15 requests/minute (2026-11-27).
@@ -210,10 +214,11 @@ def run_exam(module, cid: str, model: str, snapshot: dict, pair: Path, *, answer
     folder = ROOT / "data/items" / exam
     out = pair / exam
     references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
-    page_map, names = per_problem.exam_problems(folder, references, "pages")
+    page_map, names = per_problem.exam_problems(folder, references, mode.MODE)
     pages = exam_pages(folder)
     excluded = per_problem.EXCLUDED_PAGES.get(exam, frozenset())
-    allowed = {n: p for n, p in enumerate(pages, 1) if n not in excluded}
+    # Text mode shows no page images: the problem text (ctx.problem_text()) is the input.
+    allowed = {} if mode.TEXT else {n: p for n, p in enumerate(pages, 1) if n not in excluded}
     settings = target_settings(module, model)
     helpers = frozenset(module.META.get("helpers", []))
 
@@ -349,7 +354,7 @@ def dry_run(cid: str, model: str, snapshots: list[dict]) -> None:
     snapshot = snapshots[0]
     folder = ROOT / "data/items" / snapshot["exam_id"]
     references = json.loads(Path(snapshot["solution_path"]).read_text(encoding="utf-8"))["answers"]
-    page_map, names = per_problem.exam_problems(folder, references, "pages")
+    page_map, names = per_problem.exam_problems(folder, references, mode.MODE)
     pages = exam_pages(folder)
 
     class Stop(Exception):
@@ -371,7 +376,7 @@ def dry_run(cid: str, model: str, snapshots: list[dict]) -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         problem = page_map["problems"][0]
-        ctx = Preview(exam_id=snapshot["exam_id"], problem=problem, pages=dict(enumerate(pages, 1)),
+        ctx = Preview(exam_id=snapshot["exam_id"], problem=problem, pages={} if mode.TEXT else dict(enumerate(pages, 1)),
                       page_count=len(pages), target=model, out=Path(tmp), settings=target_settings(module, model),
                       helpers=frozenset(module.META.get("helpers", [])))
         try:
@@ -380,7 +385,7 @@ def dry_run(cid: str, model: str, snapshots: list[dict]) -> None:
             pass
     for s in snapshots:
         pm, _ = per_problem.exam_problems(ROOT / "data/items" / s["exam_id"],
-                                          json.loads(Path(s["solution_path"]).read_text(encoding="utf-8"))["answers"], "pages")
+                                          json.loads(Path(s["solution_path"]).read_text(encoding="utf-8"))["answers"], mode.MODE)
         print(f"{s['exam_id']}: {len(pm['problems'])} problems, pages {[p['pages'] for p in pm['problems']]}")
 
 
@@ -404,8 +409,8 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     for model in args.model:
-        if model not in MULTIMODAL_MODELS:
-            p.error(f"Not a reviewed multimodal model: {model}")
+        if model not in (MODEL_KINDS if mode.TEXT else MULTIMODAL_MODELS):
+            p.error(f"Not a reviewed {'' if mode.TEXT else 'multimodal '}model: {model}")
     JUDGE_WORKERS = args.judge_workers
     api.configure_limits({k: int(v) for k, v in (item.split("=", 1) for item in args.max_inflight)})
     ids = common.read_manifest(args.exams)[: args.screen or None]

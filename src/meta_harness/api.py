@@ -34,6 +34,7 @@ from baseline_multimodal_harness.baseline_png_harness import split_answer_conten
 from baseline_multimodal_harness.models import Settings, lower_effort  # noqa: F401  (re-exported for candidates)
 from baseline_multimodal_harness.per_problem import TRANSIENT_WAITS, problem_text, problem_validator
 from baseline_multimodal_harness.recovery import parse_json_response
+from meta_harness import mode
 
 __all__ = ["Context", "Reply", "CallError", "TimeLimit", "BudgetExceeded", "Settings", "lower_effort",
            "parse_json", "configure_limits"]
@@ -54,6 +55,11 @@ MISTRAL = "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
 # call may still switch thinking off for a deliberate step). Apertus thinks; Mistral has no thinking control.
 SETUP_DEFAULTS = {APERTUS_THINKING: {"temperature": 1.0}, MISTRAL: {"temperature": 1.0}, GEMMA: {"temperature": 1.0}}
 SETUP_FIXED = {APERTUS_THINKING: {"thinking": "on"}, GEMMA: {"thinking": "on"}}
+if mode.TEXT:
+    # Text setup (user, 2026-12-05): Apertus 1.5 70B without thinking (the non-thinking deployment, thinking
+    # off; a call cannot switch it on), Mistral as in pages, Gemma (held out) thinking on as in pages.
+    SETUP_DEFAULTS[APERTUS] = {"temperature": 1.0}
+    SETUP_FIXED[APERTUS] = {"thinking": "off"}
 # A stream dropped (or closed without a finish reason) after this long is a time limit, not a transport
 # error: the CSCS endpoint cuts streams at ~300 s (models.py, 2026-11-21), the RCP one at ~900 s.
 TIME_LIMIT_FLOOR_SECONDS = 240
@@ -61,6 +67,8 @@ POLICY = {"version": 3, "thinking_fallback": {k: [m, o] for k, (m, o) in THINKIN
           "setup_defaults": SETUP_DEFAULTS, "setup_fixed": SETUP_FIXED,
           "time_limit": f"time budget, or a drop after min(max_seconds/2, {TIME_LIMIT_FLOOR_SECONDS}) s",
           "max_calls_per_problem": MAX_CALLS_PER_PROBLEM}
+if mode.TEXT:  # pages runs keep their recorded POLICY unchanged; text runs record their input
+    POLICY["input"] = "text: per_problem.problem_text (dataset transcription, page map m5 figure descriptions)"
 
 
 # HTTP 429/5xx waits for answer requests: the baseline's 8, then 8 more of 300 s. The judges share the
@@ -164,17 +172,25 @@ class Context:
 
     @property
     def problem_pages(self) -> list[int]:
-        """The pages the baseline shows: front matter + this problem's pages (+ formula appendix)."""
-        return list(self.problem["pages"])
+        """The pages the baseline shows: front matter + this problem's pages (+ formula appendix).
+        Text mode: none (no page images are available)."""
+        return [] if mode.TEXT else list(self.problem["pages"])
 
     @property
     def figure_pages(self) -> list[int]:
-        return list(self.problem.get("figure_pages", []))
+        return [] if mode.TEXT else list(self.problem.get("figure_pages", []))
 
     def dataset_text(self) -> str:
-        """The problem as transcribed in the dataset (marks the run as condition dataset_text)."""
-        self.used_dataset_text = True
+        """The problem as transcribed in the dataset (marks the run as condition dataset_text).
+        Text mode: this is the input itself (what the benchmark's text mode shows), so no mark."""
+        if not mode.TEXT:
+            self.used_dataset_text = True
         return problem_text(self.problem)
+
+    def problem_text(self) -> str:
+        """Text mode: the problem as the benchmark's text mode shows it (transcription, figure descriptions,
+        parts with points and options). Pages mode: the same as dataset_text() (marks the run)."""
+        return self.dataset_text()
 
     def validate(self, value) -> None:
         """The baseline check: exactly the listed IDs with the listed types, valid entries; raises ValueError."""
@@ -209,6 +225,9 @@ class Context:
         model = model or self.target
         if model != self.target and model not in self.helpers:
             raise PermissionError(f"Model {model} is neither the target nor a declared helper")
+        if mode.TEXT and SETUP_FIXED.get(model, {}).get("thinking") == "off" and overrides.get("thinking") not in (None, "off"):
+            overrides = {**overrides, "thinking": "off"}  # text setup: a non-thinking target stays non-thinking
+            label = f"{label}_nothinkfixed"
         current = replace(settings or self.settings, **overrides)
         try:
             current.request_options(model)
