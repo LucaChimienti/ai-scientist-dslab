@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import threading
 import time
 
 if not __package__:
@@ -49,6 +50,7 @@ def main() -> int:
                         help="Retry problems that failed (or were filled with thinking off) with this error; ANY = all")
     parser.add_argument("--workers", type=int, default=1, help="Problems answered at a time")
     parser.add_argument("--judge-workers", type=int, default=2, help="Judge requests at a time per judge")
+    parser.add_argument("--exam-workers", type=int, default=1, help="Exams graded at a time")
     parser.add_argument("--skip-retry", action="store_true",
                         help="Do not ask anything again: only merge and grade the copies (after a crash in grading)")
     parser.add_argument("--dry-run", action="store_true")
@@ -108,49 +110,55 @@ def main() -> int:
         root.mkdir(parents=True, exist_ok=True)
         common.save_json(results_path, results)
 
-    for exam_id in sorted(copies):
-        entry = next(e for e in summary["exams"] if e["exam_id"] == exam_id)
-        copy = copies[exam_id]
-        folder = ROOT / "data/items" / exam_id
-        solution = ROOT / "data/prepared_solutions" / exam_id / "answers.json"
-        references = json.loads(solution.read_text(encoding="utf-8"))["answers"]
-        result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,
-                                    effort_fallback=effort_fallback, code_rounds=0, retry_failed=False)
-        evaluation = copy / "grades" / "evaluation.json"
-        # Set aside by this script: a marker, or (runs before the marker existed) a grades.before_fill_ folder
-        # from 2026-12-10 on. The copies also carry the baseline's own grades.before_fill_<2026-11> folders.
-        regraded = (copy / ".retry_grades_set_aside").exists() or any(
-            d.name >= "grades.before_fill_20261210" for d in copy.glob("grades.before_fill_*"))
-        if regraded and evaluation.exists() and evaluation.stat().st_mtime >= result.stat().st_mtime \
-                and exam_id in results["exams"]:
-            print(f"  {exam_id}: already graded", flush=True)
-            continue
-        if not regraded:  # first time: set the copied grades aside, keep the unchanged ones
-            kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
-            (copy / ".retry_grades_set_aside").write_text(stamp)
-            print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
-        report = None
-        for wait in (60, 120, 300, 600, 900, None):  # grade_exam reuses the per-problem grades already saved
-            try:
-                report = grade_exam(result, solution, copy / "grades", judges=tuple(answer_judges),
-                                    **{**JUDGE_DEFAULTS, "workers": args.judge_workers})
-                break
-            except Exception as exc:  # judge rate limits outlasting the grader's own waits
-                print(f"  {exam_id}: grading failed ({type(exc).__name__}); "
-                      + (f"retrying in {wait} s" if wait else "left for a later run"), flush=True)
-                if wait:
-                    time.sleep(wait)
-        if report is None:
-            continue
-        provenance = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
-        maximum = number(report["total_max_points"])
-        results["exams"][exam_id] = {
-            "copy": str(copy), "retried_utc": stamp, "unanswered_question_ids": provenance["unanswered_question_ids"],
-            "percentage_before": entry["percentage"], "percentage": report["percentage"],
-            "percentage_strict_before": entry.get("percentage_strict", entry["percentage"]),
-            "percentage_strict": strict_percentage(report, provenance["fallback_question_ids"], maximum)}
-        print(f"  {exam_id}: {entry['percentage']:.2f}% -> {report['percentage']:.2f}%", flush=True)
-        save()
+    lock = threading.Lock()
+
+    def grade_one(exam_id: str) -> None:
+            entry = next(e for e in summary["exams"] if e["exam_id"] == exam_id)
+            copy = copies[exam_id]
+            folder = ROOT / "data/items" / exam_id
+            solution = ROOT / "data/prepared_solutions" / exam_id / "answers.json"
+            references = json.loads(solution.read_text(encoding="utf-8"))["answers"]
+            result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,
+                                        effort_fallback=effort_fallback, code_rounds=0, retry_failed=False)
+            evaluation = copy / "grades" / "evaluation.json"
+            # Set aside by this script: a marker, or (runs before the marker existed) a grades.before_fill_ folder
+            # from 2026-12-10 on. The copies also carry the baseline's own grades.before_fill_<2026-11> folders.
+            regraded = (copy / ".retry_grades_set_aside").exists() or any(
+                d.name >= "grades.before_fill_20261210" for d in copy.glob("grades.before_fill_*"))
+            if regraded and evaluation.exists() and evaluation.stat().st_mtime >= result.stat().st_mtime \
+                    and exam_id in results["exams"]:
+                print(f"  {exam_id}: already graded", flush=True)
+                return
+            if not regraded:  # first time: set the copied grades aside, keep the unchanged ones
+                kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
+                (copy / ".retry_grades_set_aside").write_text(stamp)
+                print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
+            report = None
+            for wait in (60, 120, 300, 600, 900, None):  # grade_exam reuses the per-problem grades already saved
+                try:
+                    report = grade_exam(result, solution, copy / "grades", judges=tuple(answer_judges),
+                                        **{**JUDGE_DEFAULTS, "workers": args.judge_workers})
+                    break
+                except Exception as exc:  # judge rate limits outlasting the grader's own waits
+                    print(f"  {exam_id}: grading failed ({type(exc).__name__}); "
+                          + (f"retrying in {wait} s" if wait else "left for a later run"), flush=True)
+                    if wait:
+                        time.sleep(wait)
+            if report is None:
+                return
+            provenance = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
+            maximum = number(report["total_max_points"])
+            with lock:
+                results["exams"][exam_id] = {
+                    "copy": str(copy), "retried_utc": stamp, "unanswered_question_ids": provenance["unanswered_question_ids"],
+                    "percentage_before": entry["percentage"], "percentage": report["percentage"],
+                    "percentage_strict_before": entry.get("percentage_strict", entry["percentage"]),
+                    "percentage_strict": strict_percentage(report, provenance["fallback_question_ids"], maximum)}
+                save()
+            print(f"  {exam_id}: {entry['percentage']:.2f}% -> {report['percentage']:.2f}%", flush=True)
+
+    with ThreadPoolExecutor(max(1, args.exam_workers)) as pool:
+        list(pool.map(grade_one, sorted(copies)))
     save()
     if results["exams_pending"]:
         print(f"Not graded yet: {results['exams_pending']}; run again with --skip-retry", flush=True)
