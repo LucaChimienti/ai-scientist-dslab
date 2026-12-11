@@ -117,13 +117,17 @@ def main() -> int:
         result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,
                                     effort_fallback=effort_fallback, code_rounds=0, retry_failed=False)
         evaluation = copy / "grades" / "evaluation.json"
-        regraded = any(copy.glob("grades.before_fill_*"))
+        # Set aside by this script: a marker, or (runs before the marker existed) a grades.before_fill_ folder
+        # from 2026-12-10 on. The copies also carry the baseline's own grades.before_fill_<2026-11> folders.
+        regraded = (copy / ".retry_grades_set_aside").exists() or any(
+            d.name >= "grades.before_fill_20261210" for d in copy.glob("grades.before_fill_*"))
         if regraded and evaluation.exists() and evaluation.stat().st_mtime >= result.stat().st_mtime \
                 and exam_id in results["exams"]:
             print(f"  {exam_id}: already graded", flush=True)
             continue
         if not regraded:  # first time: set the copied grades aside, keep the unchanged ones
             kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
+            (copy / ".retry_grades_set_aside").write_text(stamp)
             print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
         report = None
         for wait in (60, 120, 300, 600, 900, None):  # grade_exam reuses the per-problem grades already saved
