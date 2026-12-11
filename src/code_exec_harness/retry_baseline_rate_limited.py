@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -48,6 +49,8 @@ def main() -> int:
                         help="Retry problems that failed (or were filled with thinking off) with this error; ANY = all")
     parser.add_argument("--workers", type=int, default=1, help="Problems answered at a time")
     parser.add_argument("--judge-workers", type=int, default=2, help="Judge requests at a time per judge")
+    parser.add_argument("--skip-retry", action="store_true",
+                        help="Do not ask anything again: only merge and grade the copies (after a crash in grading)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -89,9 +92,22 @@ def main() -> int:
         print(f"  {entry['exam_id']} {problem['problem_id']}: {'answered' if ok else 'not answered (kept as before)'}", flush=True)
         return ok
 
-    with ThreadPoolExecutor(max(1, args.workers)) as pool:
-        outcomes = list(pool.map(retry, jobs))
-    print(f"Answered {sum(outcomes)}/{len(outcomes)} with the batch's settings", flush=True)
+    if not args.skip_retry:
+        with ThreadPoolExecutor(max(1, args.workers)) as pool:
+            outcomes = list(pool.map(retry, jobs))
+        print(f"Answered {sum(outcomes)}/{len(outcomes)} with the batch's settings", flush=True)
+
+    def save() -> None:
+        by_exam = {e["exam_id"]: e for e in summary["exams"]}
+        def score(key: str) -> float:
+            return sum(results["exams"].get(i, {}).get(key, by_exam[i].get(key, by_exam[i]["percentage"]))
+                       for i in by_exam) / len(by_exam)
+        results["corrected_score_percent"] = score("percentage")
+        results["corrected_score_strict_percent"] = score("percentage_strict")
+        results["exams_pending"] = sorted(set(copies) - set(results["exams"]))
+        root.mkdir(parents=True, exist_ok=True)
+        common.save_json(results_path, results)
+
     for exam_id in sorted(copies):
         entry = next(e for e in summary["exams"] if e["exam_id"] == exam_id)
         copy = copies[exam_id]
@@ -100,10 +116,28 @@ def main() -> int:
         references = json.loads(solution.read_text(encoding="utf-8"))["answers"]
         result = answer.answer_exam(folder, references, copy, model=model, settings=settings, workers=1,
                                     effort_fallback=effort_fallback, code_rounds=0, retry_failed=False)
-        kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
-        print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
-        report = grade_exam(result, solution, copy / "grades", judges=tuple(answer_judges),
-                            **{**JUDGE_DEFAULTS, "workers": args.judge_workers})
+        evaluation = copy / "grades" / "evaluation.json"
+        regraded = any(copy.glob("grades.before_fill_*"))
+        if regraded and evaluation.exists() and evaluation.stat().st_mtime >= result.stat().st_mtime \
+                and exam_id in results["exams"]:
+            print(f"  {exam_id}: already graded", flush=True)
+            continue
+        if not regraded:  # first time: set the copied grades aside, keep the unchanged ones
+            kept, total = restore_grades(copy, exam_id, fp["grading_settings"], stamp)
+            print(f"  {exam_id}: kept {kept}/{total} judge problem grades; grading the rest", flush=True)
+        report = None
+        for wait in (60, 120, 300, 600, 900, None):  # grade_exam reuses the per-problem grades already saved
+            try:
+                report = grade_exam(result, solution, copy / "grades", judges=tuple(answer_judges),
+                                    **{**JUDGE_DEFAULTS, "workers": args.judge_workers})
+                break
+            except Exception as exc:  # judge rate limits outlasting the grader's own waits
+                print(f"  {exam_id}: grading failed ({type(exc).__name__}); "
+                      + (f"retrying in {wait} s" if wait else "left for a later run"), flush=True)
+                if wait:
+                    time.sleep(wait)
+        if report is None:
+            continue
         provenance = json.loads(result.with_name("provenance.json").read_text(encoding="utf-8"))
         maximum = number(report["total_max_points"])
         results["exams"][exam_id] = {
@@ -112,14 +146,10 @@ def main() -> int:
             "percentage_strict_before": entry.get("percentage_strict", entry["percentage"]),
             "percentage_strict": strict_percentage(report, provenance["fallback_question_ids"], maximum)}
         print(f"  {exam_id}: {entry['percentage']:.2f}% -> {report['percentage']:.2f}%", flush=True)
-    by_exam = {e["exam_id"]: e for e in summary["exams"]}
-    def score(key: str, new_key: str) -> float:
-        return sum(results["exams"].get(i, {}).get(new_key, by_exam[i].get(key, by_exam[i]["percentage"]))
-                   for i in by_exam) / len(by_exam)
-    results["corrected_score_percent"] = score("percentage", "percentage")
-    results["corrected_score_strict_percent"] = score("percentage_strict", "percentage_strict")
-    root.mkdir(parents=True, exist_ok=True)
-    common.save_json(results_path, results)
+        save()
+    save()
+    if results["exams_pending"]:
+        print(f"Not graded yet: {results['exams_pending']}; run again with --skip-retry", flush=True)
     print(f"{model}: {results['batch_score_percent']:.2f}% -> corrected {results['corrected_score_percent']:.2f}% "
           f"(strict {results['corrected_score_strict_percent']:.2f}%); {results_path}")
     return 0
