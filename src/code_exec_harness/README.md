@@ -119,6 +119,7 @@ score leaves those fills out in both conditions.
 | Qwen 3.8 27B | 91.71 | 92.37 | −0.7 | 90.42 / 91.00 | 3 / 3 | 119 / 303 |
 | DeepSeek V4.1 Flash | 87.89 | 91.81 | −3.9 | 76.10 / 78.54 | 15 / 5 | 22 / 303 |
 | Gemma 4 31B | 80.94 | 66.74 | +14.2 | 71.64 / 48.35 | 5 / 26 | 1 / 303 |
+| Gemma 4 31B, code off with its failed problems re-run (2026-12-10) | 80.94 | 77.28 | +3.7 | 71.64 / 76.17 | 5 / 14 | 1 / 303 |
 | Mistral Small 3.2 | 31.06 | 35.46 | −4.4 | 31.06 / 35.46 | 12 / 17 | 117 / 303 |
 
 How to read it:
@@ -126,8 +127,17 @@ How to read it:
   to rate limits (QuantenmechanikI/23uzk6ju A), and it is gone after the retry.
 - **DeepSeek:** −3.9. It barely runs code (7 % of problems), but leaves 15 problems unanswered against 5,
   mostly by hitting its token limit even at low effort.
-- **Gemma:** +14.2. This is not a code effect: Gemma ran code once. The CSCS endpoint produced tokens about
-  1.5× faster than during the baseline (2026-11), so far fewer streams were cut off at ~300 s.
+- **Gemma:** +14.2 against the original baseline, but this is not a code effect: Gemma ran code once.
+  - The CSCS endpoint produced tokens about 1.5× faster than during the baseline (2026-11), so far fewer
+    streams were cut off at ~300 s.
+  - The baseline's 99 problems that failed with thinking on were run again on 2026-12-10 with code off
+    (`retry_baseline_rate_limited.py --error ANY`, on copies in `data/code_exec_harness/baseline_retries_ANY/`).
+    85 got a thinking-on answer, and code off rose to 77.28 (strict 76.17).
+  - What remains: +3.7 normal, and −4.5 strict. Code on needed more thinking-off fills (36 problems
+    against 14).
+  - On the 824 parts that both runs answered with thinking on, code on scores 85.7 % against 82.2 %. Most of
+    those code-off answers date from 2026-11, so a same-day code-off run would be needed to separate the code
+    prompt from the endpoint.
 - **Mistral:** −4.4, with fewer unanswered problems, so the loss comes from wrong answers. This matches the
   validation set (−6.0): a weak model that runs code often (39 %) gets worse.
 
@@ -202,18 +212,67 @@ temperature 0, default effort.
 | GLM 5.3 Flash | **88.9** | 90.5 | 87.2 | 88.8 | 89.4 |
 | DeepSeek V4.1 Flash | **86.5** | 87.9 | 84.8 | 87.0 | 87.6 |
 | Apertus 1.5 70B | **3.7** | 3.7 | 3.7 | 3.6 | 3.6 |
+| Mistral Small 3.2 | **33.5** | 35.7 | 32.4 | 32.6 | – |
 
 The judge study's DeepSeek and GLM grades differ slightly from the two-judge batch because they were
 regraded.
 
+**Mistral Small 3.2** has its own code-off run, `code_off/…/batches/20261207T171158_473945Z` (the
+baseline request, temperature 0). Its three grades above come from that batch, each judge with its own rubric,
+like the other rows. On 2026-12-10 the run was imported into `validation_set_v1`
+(`batches/imported_20261207T171158_473945Z`) and added to the judge study (see below).
+
 Other baselines are not equivalent to code off:
-- **Mistral Small 3.2 and Apertus 70B-thinking** have only `data/meta_harness/runs/c000_baseline/`. That run
-  differs from code off: temperature 1.0, Kimi as the only judge, and the Apertus thinking fallback. The
-  scores are 25.2 % for Mistral and 3.2 % for Apertus.
+- **Apertus 70B-thinking** has only `data/meta_harness/runs/c000_baseline/`. That run differs from code off:
+  temperature 1.0, Kimi as the only judge, and the Apertus thinking fallback. It scores 3.2 %. (Mistral
+  scored 25.2 % there.)
 - **Kimi K3.1 Pro and Gemma 4** have only `data/benchmark_sets/benchmark_v2_pages/`, which contains none of
   the 12 validation exams.
 
-All four of these models need a `--code-exec off` run of their own.
+These three models still need a `--code-exec off` run of their own.
+
+### Judge study with Mistral answers (validation_set_v1, Kimi rubric), 2026-12-11
+Nine judges grade five answer models with Kimi's rubric. The run added Mistral's code-off answers (above) to
+the study's four earlier answer models.
+- **Reused grades:** Kimi's existing grades of the Mistral run were copied in (same rubric, settings and
+  prompt). DeepSeek's and GLM's existing grades used their own rubrics, so these two regraded with Kimi's.
+  The other 48 answer sets were not regraded.
+- **Coverage:** 539 of 540 cells. The missing cell is Apertus 8B on Mistral, AllgemeineMechanik/dwpi9eis: its
+  output was invalid on all three passes.
+- **Files:** script `data/benchmark_sets/validation_set_v1/run_judge_study_mistral.sh`, log
+  `judge_study_mistral.log`, tables `judge_study_v1_kimi_rubric/` (`analysis.md`, `exam_scores.csv`).
+
+Mean exam % (12 exams each; Apertus 8B on Mistral: 11). Reference = median of the nine judges per answer
+set. Bias = mean(judge − reference) and spread = mean |judge − reference|, both over all five answer models.
+r = correlation with the reference over the non-floor answer models (all except Apertus 70B).
+
+| judge | Apertus 70B | DeepSeek V4.1 | **Mistral 3.2** | GLM 5.3 Flash | Qwen 3.8 | bias | spread | r |
+|---|---|---|---|---|---|---|---|---|
+| Kimi K3.1 Pro | 3.6 | 87.0 | 32.6 | 88.8 | 91.8 | −0.1 | 1.3 | 1.00 |
+| GLM 5.3 | 3.4 | 86.8 | 32.7 | 87.1 | 92.2 | −0.5 | 1.5 | 1.00 |
+| DeepSeek V4.1 Flash | 3.4 | 88.3 | 34.5 | 90.2 | 91.9 | +0.8 | 1.2 | 1.00 |
+| Qwen 3.8 27B | 3.4 | 86.9 | 31.5 | 87.8 | 90.1 | −1.0 | 1.6 | 0.99 |
+| Gemma 4 31B | 3.1 | 88.8 | 33.4 | 90.9 | 93.2 | +1.0 | 2.2 | 0.99 |
+| Mistral Small 3.2 | 4.6 | 84.4 | 42.5 | 87.0 | 89.7 | +0.7 | 4.5 | 0.97 |
+| Apertus 70B-thinking | 3.5 | 81.7 | 33.9 | 85.6 | 85.9 | −2.8 | 6.6 | 0.93 |
+| gpt-oss-120b | 3.9 | 74.2 | 28.0 | 79.2 | 82.5 | −7.3 | 7.9 | 0.96 |
+| Apertus 8B-thinking | 22.7 | 91.9 | 70.4 | 94.7 | 94.5 | +13.4 | 13.5 | 0.84 |
+| *reference (median)* | 3.5 | 87.1 | 33.0 | 88.9 | 91.9 | | | |
+
+How to read it:
+- **The strong judges agree on a mid-range model too.** Kimi, GLM, DeepSeek, Qwen and Gemma give Mistral
+  31.5–34.5 %. Kimi stays at the median (bias −0.1). Kimi, GLM and DeepSeek stay the judges.
+- **Single exams are noisier for a weak model.** Per exam, the five strong judges are on average 8.0 points
+  apart on Mistral's answers, against 4–6 for DeepSeek, GLM and Qwen answers. The largest gap on one exam
+  is 21.7 points. Compare weak models over all 12 exams or by changed parts, not exam by exam.
+- **Mistral favours its own answers.** As a judge it gives Mistral 42.5 % against the 33.0 % median and
+  grades the other models slightly low: a family preference of +11.8 points, the only clear one in the
+  study. GLM (−1.7), DeepSeek (+0.3) and Qwen (−0.8) show none.
+- **gpt-oss is still the strict outlier** (28.0 % on Mistral, −7.3 bias). In free response it awards 69 %
+  of the points; the others award about 79 % (non-floor answers).
+- **Apertus 8B is unusable as a judge.** It gives Mistral 70.4 %.
+- **Rubric choice barely matters for the benchmark judges.** On Mistral, own rubric vs Kimi's: DeepSeek
+  35.7 vs 34.5 %, GLM 32.4 vs 32.7 %.
 
 ## Results (validation_set_v1, 12 exams, three judges), 2026-12-07
 Batches are under `data/code_exec_harness/runs/<condition>/<model>/batches/`. Every row has one run per
