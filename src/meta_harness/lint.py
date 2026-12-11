@@ -41,7 +41,7 @@ FORBIDDEN_ATTRIBUTES = {"read_text", "read_bytes", "write_text", "write_bytes", 
 FORBIDDEN_TEXT = re.compile(r"prepared_solutions|rubrics/|data/|\w\.json\b|solution_p\d|\.png\b|\.pdf\b", re.I)
 SHINGLE = 8
 # One common harness for every model (user, 2026-11-28). The seed predates the rule (its per-model
-# settings equal api.SETUP_FIXED). Iteration-1 candidates are archived in data/meta_harness_archive/.
+# settings equal api.SETUP_FIXED). Iteration-1 candidates are archived in data/meta_harness_archive/ (packed: data/meta_harness_archive_20261210.tar.gz).
 LEGACY_MODEL_SPECIFIC = {"c000_baseline"}
 MODEL_WORDS = re.compile(r"apertus|gemma|mistral|qwen|kimi|deepseek|glm|gpt-oss|nemotron|swiss-ai|"
                          r"cscs-inference|rcp-aiaas|swissai-research", re.I)

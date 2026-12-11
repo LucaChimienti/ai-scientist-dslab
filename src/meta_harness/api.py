@@ -46,18 +46,33 @@ MAX_CALLS_PER_PROBLEM = 24
 GEMMA = "CSCS-Inference/google/gemma-4-31B-it"
 APERTUS_THINKING = "CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking"
 APERTUS = "CSCS-Inference/swiss-ai/Apertus-v1.5-70B"
-THINKING_FALLBACK = {GEMMA: (GEMMA, {"thinking": "off"}), APERTUS_THINKING: (APERTUS, {"thinking": "off"})}
 MISTRAL = "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+# Held-out models beyond the search (user, 2026-12-11): run at their benchmark-v2 baselines' thinking level.
+KIMI = "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"
+GLM_FLASH = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
+DEEPSEEK = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+QWEN = "SwissAI-Research/Qwen/Qwen3.8-27B"
+# 2026-12-11 (user): the fallback covers every thinking run whose deployment can switch thinking off.
+# GLM 5.3 is thinking-only (no fallback); Apertus 70B and Mistral do not think.
+THINKING_OFF = {"thinking": "off", "reasoning_effort": "default"}
+THINKING_FALLBACK = {GEMMA: (GEMMA, THINKING_OFF), APERTUS_THINKING: (APERTUS, THINKING_OFF),
+                     KIMI: (KIMI, THINKING_OFF), DEEPSEEK: (DEEPSEEK, THINKING_OFF), QWEN: (QWEN, THINKING_OFF)}
 # Setup settings per model (user, 2026-11-28: one common harness for all models; 2026-11-30: start every
 # model at temperature 1.0). SETUP_DEFAULTS are the starting values: a candidate may change them in
 # META["settings"]["default"] or per call. SETUP_FIXED is applied last and cannot be changed by META (a
 # call may still switch thinking off for a deliberate step). Apertus thinks; Mistral has no thinking control.
 SETUP_DEFAULTS = {APERTUS_THINKING: {"temperature": 1.0}, MISTRAL: {"temperature": 1.0}, GEMMA: {"temperature": 1.0}}
-SETUP_FIXED = {APERTUS_THINKING: {"thinking": "on"}, GEMMA: {"thinking": "on"}}
+SETUP_FIXED = {APERTUS_THINKING: {"thinking": "on"}, GEMMA: {"thinking": "on"},
+               # as their benchmark-v2 baselines (provenance settings): Kimi and GLM at effort high,
+               # DeepSeek and Qwen at the provider default (they think), Apertus 70B without thinking
+               APERTUS: {"thinking": "off"}, KIMI: {"thinking": "auto", "reasoning_effort": "high"},
+               GLM_FLASH: {"thinking": "auto", "reasoning_effort": "high"},
+               DEEPSEEK: {"thinking": "auto", "reasoning_effort": "default"},
+               QWEN: {"thinking": "auto", "reasoning_effort": "default"}}
 # A stream dropped (or closed without a finish reason) after this long is a time limit, not a transport
 # error: the CSCS endpoint cuts streams at ~300 s (models.py, 2026-11-21), the RCP one at ~900 s.
 TIME_LIMIT_FLOOR_SECONDS = 240
-POLICY = {"version": 3, "thinking_fallback": {k: [m, o] for k, (m, o) in THINKING_FALLBACK.items()},
+POLICY = {"version": 4, "thinking_fallback": {k: [m, o] for k, (m, o) in THINKING_FALLBACK.items()},
           "setup_defaults": SETUP_DEFAULTS, "setup_fixed": SETUP_FIXED,
           "time_limit": f"time budget, or a drop after min(max_seconds/2, {TIME_LIMIT_FLOOR_SECONDS}) s",
           "max_calls_per_problem": MAX_CALLS_PER_PROBLEM}
@@ -210,6 +225,9 @@ class Context:
         if model != self.target and model not in self.helpers:
             raise PermissionError(f"Model {model} is neither the target nor a declared helper")
         current = replace(settings or self.settings, **overrides)
+        if overrides.get("thinking") == "off" and "reasoning_effort" not in overrides:
+            # a deliberate no-thinking step: an effort level cannot be sent with thinking off
+            current = replace(current, reasoning_effort="default")
         try:
             current.request_options(model)
         except ValueError:

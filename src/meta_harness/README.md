@@ -43,7 +43,8 @@ runner answers the search set with each one and grades it with the unchanged ben
   - **Every model starts at temperature 1.0 (user, 2026-11-30)**: `api.SETUP_DEFAULTS`, in `api.POLICY`
     version 3. Candidates may change temperature and top_p in `META["settings"]["default"]` or per call;
     thinking stays fixed (`api.SETUP_FIXED`).
-  - Archives in `data/meta_harness_archive/`:
+  - Archives in `data/meta_harness_archive/`, packed on 2026-12-10 into `data/meta_harness_archive_20261210.tar.gz`
+    (file quota; `tar -xzf` in `data/` restores the folder):
     - `20261128_iteration1_gemma/`: a first iteration on Apertus-thinking and Gemma 4 31B.
     - `20261130_claude_proposer_temp0/`: 2 full iterations and a partial third, on Apertus-thinking and Mistral
       at temperature 0 with Claude as the proposer. The best was c008_part_groups, +15.9 points mean on 12

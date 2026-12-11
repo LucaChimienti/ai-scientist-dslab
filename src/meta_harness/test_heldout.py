@@ -43,13 +43,17 @@ def main() -> int:
     p.add_argument("--answer-workers", type=int, default=4)
     p.add_argument("--grade-workers", type=int, default=2)
     p.add_argument("--judge-workers", type=int, default=runner.JUDGE_WORKERS)
+    p.add_argument("--max-inflight", nargs="*", default=[], metavar="PROVIDER=N",
+                   help="Answer requests in flight per provider (default 2 each), e.g. CSCS-Inference=3")
+    p.add_argument("--skip-search-check", action="store_true",
+                   help="Run search models without a full search-set score (user decision, 2026-12-11: c052)")
     p.add_argument("--confirm", action="store_true", help="Required: this spends the held-out set")
     args = p.parse_args()
     search = common.read_manifest(runner.SEARCH_SET)
     for cid in args.candidate:
         if lint.check(cid):
             p.error(f"{cid} fails lint")
-        for model in [m for m in args.model if m in runner.TARGETS]:  # held-out models: never searched
+        for model in [m for m in args.model if m in runner.TARGETS and not args.skip_search_check]:
             score_path = runner.RUNS / cid / model_slug(model) / "score.json"
             score = json.loads(score_path.read_text(encoding="utf-8")) if score_path.exists() else {}
             if score.get("code_sha256") != runner.code_sha(cid) or \
@@ -57,6 +61,7 @@ def main() -> int:
                 p.error(f"{cid} is not scored on the whole search set for {model}")
     if not args.confirm:
         p.error("Pass --confirm to run on the held-out set")
+    api.configure_limits({k: int(v) for k, v in (item.split("=", 1) for item in args.max_inflight)})
     snapshots = preflight(ROOT, common.read_manifest(HELDOUT))
     runner.JUDGE_WORKERS = args.judge_workers
     runner.JUDGES_USED = tuple(JUDGES)  # the benchmark's three judges: comparable with the baseline batches
