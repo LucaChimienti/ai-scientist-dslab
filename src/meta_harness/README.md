@@ -79,7 +79,8 @@ src/meta_harness/loopctl.sh stop       # soft stop after the current phase;  loo
 Parallelism: `--exam-workers` (exams per pair, default 2), `--answer-workers` (problems per exam, default 2),
 `--grade-workers` (exams being graded at the same time across the process, default 4) and
 `--max-inflight CSCS-Inference=2 RCP-AIaaS=2` (answer requests in flight per provider, shared by all pairs of
-one process; default 2 each). The endpoints allow about 15 requests per minute. With higher values on
+one process; default 2 each). Answered exams wait for grading in their own queue and free their exam worker, so
+grading never blocks answering. The endpoints allow about 15 requests per minute. With higher values on
 2026-11-27, three runner processes got mostly HTTP 429. A problem that exhausts its 429 waits counts as a
 failed attempt, so contention can lower a score.
 HTTP 429/5xx are retried after 30–300 s waits, as in the baseline. `--no-grade` answers without judges, so

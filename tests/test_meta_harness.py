@@ -4,6 +4,8 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -408,6 +410,50 @@ class GradeRetryTest(unittest.TestCase):
                 with patch.object(runner, "grade_exam", side_effect=TimeoutError("Time budget exceeded")):
                     with self.assertRaises(TimeoutError):
                         runner.grade_with_retries(Path("a"), Path("s"), grades, threading.Semaphore(1), label="x")
+
+
+class GradingQueueTest(unittest.TestCase):
+    def run_pair(self, grade_answered, *, grade=True):
+        self.answered = []
+
+        def run_exam(module, cid, model, snapshot, pair, **kwargs):
+            self.assertFalse(kwargs["grade"])
+            self.answered.append(snapshot["exam_id"])
+            return {"exam_id": snapshot["exam_id"], "status": "answered", "condition": "target_only",
+                    "calls": {}, "missing_question_ids": [], "problems": 1,
+                    "problems_failed": 0, "problems_partial": 0}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "run_exam", run_exam), \
+                patch.object(runner, "grade_answered", grade_answered), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return runner.run_pair("c000_baseline", runner.TARGETS[0], [{"exam_id": e} for e in ("a/1", "b/2", "c/3")],
+                                   Path(tmp), exam_workers=1, answer_workers=1,
+                                   grade_lock=threading.Semaphore(1), grade=grade)
+
+    def test_waiting_for_grading_does_not_block_answering(self):
+        def grade(entry, *args, **kwargs):
+            deadline = time.monotonic() + 10
+            while len(self.answered) < 3:  # grading cannot finish before every exam is answered
+                if time.monotonic() > deadline:
+                    raise TimeoutError("answering waited for grading")
+                time.sleep(0.01)
+            return {**entry, "status": "scored", "percentage": 50.0}
+        score = self.run_pair(grade)
+        self.assertEqual([e["status"] for e in score["exams"].values()], ["scored"] * 3)
+        self.assertEqual((score["scored_exams"], score["mean_percent"]), (3, 50.0))
+
+    def test_failed_grading_marks_only_its_exam(self):
+        def grade(entry, *args, **kwargs):
+            if entry["exam_id"] == "b/2":
+                raise RuntimeError("judge down")
+            return {**entry, "status": "scored", "percentage": 50.0}
+        score = self.run_pair(grade)
+        self.assertEqual({k: e["status"] for k, e in score["exams"].items()},
+                         {"a/1": "scored", "b/2": "error", "c/3": "scored"})
+
+    def test_no_grade_only_answers(self):
+        score = self.run_pair(lambda *a, **k: self.fail("graded"), grade=False)
+        self.assertEqual({e["status"] for e in score["exams"].values()}, {"answered"})
 
 
 class SurrogateTest(unittest.TestCase):

@@ -256,6 +256,15 @@ def run_exam(module, cid: str, model: str, snapshot: dict, pair: Path, *, answer
                                                "problems": [{k: v for k, v in r.items() if k != "answers"} for r in records]})
     if not grade:
         return {**entry, "status": "answered"}
+    return grade_answered(entry, cid, model, snapshot, pair, grade_lock=grade_lock)
+
+
+def grade_answered(entry: dict, cid: str, model: str, snapshot: dict, pair: Path, *,
+                   grade_lock: threading.Semaphore) -> dict:
+    """The scored record of an exam whose answers.json is written; grades already on disk are reused."""
+    exam = snapshot["exam_id"]
+    out = pair / exam
+    answers_path = out / "answers.json"
     evaluation = out / "grades" / "evaluation.json"
     if evaluation.exists():
         report = json.loads(evaluation.read_text(encoding="utf-8"))
@@ -321,11 +330,9 @@ def run_pair(cid: str, model: str, snapshots: list[dict], root: Path, *, exam_wo
                  settings=target_settings(module, model).record(model))
     lock = threading.Lock()
 
-    def one(snapshot):
-        exam = snapshot["exam_id"]
+    def record(exam, step):
         try:
-            entry = run_exam(module, cid, model, snapshot, pair, answer_workers=answer_workers,
-                             grade_lock=grade_lock, grade=grade)
+            entry = step()
         except Exception as exc:
             entry = {"exam_id": exam, "status": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             traceback.print_exc()
@@ -336,9 +343,22 @@ def run_pair(cid: str, model: str, snapshots: list[dict], root: Path, *, exam_wo
             common.save_json(score_path, score)
         shown = f"{entry['percentage']:.1f} %" if entry.get("percentage") is not None else entry["status"]
         print(f"[{cid} | {model.rsplit('/', 1)[-1]}] {exam}: {shown}", flush=True)
+        return entry
 
-    with ThreadPoolExecutor(max(1, exam_workers)) as pool:
-        list(pool.map(one, snapshots))
+    # Grading has its own threads: an answered exam waiting for grade_lock must not hold an answering worker.
+    with ThreadPoolExecutor(max(1, len(snapshots))) as graders:
+        def one(snapshot):
+            exam = snapshot["exam_id"]
+            entry = record(exam, lambda: run_exam(module, cid, model, snapshot, pair, answer_workers=answer_workers,
+                                                  grade_lock=grade_lock, grade=False))
+            if grade and entry["status"] == "answered":
+                return graders.submit(record, exam, lambda: grade_answered(entry, cid, model, snapshot, pair,
+                                                                           grade_lock=grade_lock))
+
+        with ThreadPoolExecutor(max(1, exam_workers)) as pool:
+            for queued in list(pool.map(one, snapshots)):
+                if queued is not None:
+                    queued.result()
     return score
 
 
