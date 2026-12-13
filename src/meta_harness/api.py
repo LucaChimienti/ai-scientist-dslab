@@ -70,6 +70,27 @@ POLICY = {"version": 3, "thinking_fallback": {k: [m, o] for k, (m, o) in THINKIN
 if mode.TEXT:  # pages runs keep their recorded POLICY unchanged; text runs record their input
     POLICY["input"] = "text: per_problem.problem_text (dataset transcription, page map m5 figure descriptions)"
 
+# Strong-model transfer test (user, 2026-12-11; text only, held-out v2, c900 only, compared with the existing
+# benchmark text batches). Each model gets the settings of its benchmark batch: thinking auto (provider default,
+# thinking on), reasoning effort as there (Kimi high, the others default), temperature 0.0 as a starting value
+# (a candidate may change it), max_tokens left at the 65536 default (no thinking cap), and the benchmark's
+# retry rule: a time limit is retried once at reasoning effort low. Applied only by use_strong_setup(), so the
+# recorded POLICY of the earlier runs (Apertus, Mistral, Gemma) is unchanged.
+QWEN = "SwissAI-Research/Qwen/Qwen3.8-27B"
+GLM_FLASH = "RCP-AIaaS/zai-org/GLM-5.3-Flash"
+DEEPSEEK_FLASH = "RCP-AIaaS/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+KIMI = "RCP-AIaaS/moonshotai/Kimi-K3.1-Pro"
+STRONG_EFFORT = {KIMI: "high", QWEN: "default", GLM_FLASH: "default", DEEPSEEK_FLASH: "default"}
+
+
+def use_strong_setup() -> None:
+    for model, effort in STRONG_EFFORT.items():
+        SETUP_DEFAULTS[model] = {"temperature": 0.0}
+        SETUP_FIXED[model] = {"thinking": "auto", "reasoning_effort": effort}
+        THINKING_FALLBACK[model] = (model, {"reasoning_effort": "low"})
+    POLICY["thinking_fallback"] = {k: [m, o] for k, (m, o) in THINKING_FALLBACK.items()}
+    POLICY["strong_setup"] = "benchmark batch settings; time limit retried once at effort low (2026-12-11)"
+
 
 # HTTP 429/5xx waits for answer requests: the baseline's 8, then 8 more of 300 s. The judges share the
 # endpoint's ~15 requests/minute, so an answer request can wait behind a grading burst; giving up after

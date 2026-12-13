@@ -57,6 +57,11 @@ def main() -> int:
                 p.error(f"{cid} is not scored on the whole search set for {model}")
     if not args.confirm:
         p.error("Pass --confirm to run on the held-out set")
+    strong = [m for m in args.model if m in api.STRONG_EFFORT]
+    if strong:  # strong-model transfer test (2026-12-11): never mixed with the earlier models' runs
+        if any(m not in api.STRONG_EFFORT and m != api.APERTUS_THINKING for m in args.model):
+            p.error("Run the strong models (and Apertus thinking) apart from Apertus, Mistral and Gemma")
+        api.use_strong_setup()
     snapshots = preflight(ROOT, common.read_manifest(HELDOUT))
     runner.JUDGE_WORKERS = args.judge_workers
     runner.JUDGES_USED = tuple(JUDGES)  # the benchmark's three judges: comparable with the baseline batches
