@@ -35,5 +35,11 @@ Thumbs.db
 CLAUDE.md
 .claude/
 
-# results tables (contain exam-level numbers; shared privately)
-docs/preliminary_results.md
+# Project docs (decision log, supervisor material, results notes): kept local, not in the public repo
+docs/
+
+# Exports, logs and archives anywhere in the tree (results and handoffs are shared privately)
+*.log
+logs/
+*.zip
+*.tar.gz
