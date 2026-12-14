@@ -7,7 +7,7 @@ root with the project Python environment. Data stays git-ignored under `data/`.
 
 **Benchmark references come from the dataset release (since 2026-11-07).** Step 1 is
 `prepare_from_dataset.py`, which publishes the exams of `data/dataset/v1/` (built by
-`src/build_dataset.py`, see `docs/dataset.md`) as prepared solutions; transcription with
+`src/build_dataset.py`) as prepared solutions; transcription with
 `prepare_solutions.py` is kept for exams outside the release. Then derive the rubrics and
 run any harness:
 
