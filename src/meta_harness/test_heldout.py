@@ -26,12 +26,12 @@ from baseline_multimodal_harness import batch_common as common
 from baseline_multimodal_harness.output_paths import model_slug
 from baseline_multimodal_harness.run_benchmark import preflight
 from baseline_multimodal_harness.eval_helpers.evaluate_exam import JUDGES
-from meta_harness import api, lint, runner
+from meta_harness import api, lint, mode, runner
 
 HELDOUT = ROOT / "data/prepared_solutions/benchmark_v2.txt"
-OUT = ROOT / "data/benchmark_sets/benchmark_v2_meta_harness"
-# Never part of the search; weak models only (user, 2026-12-05). Gemma 4 31B: 66.7 % with the baseline on
-# v2 pages (strict 48.3 %, 26/303 unanswered), thinking on, CSCS ~300 s cut-off -> api.THINKING_FALLBACK.
+OUT = mode.HELDOUT_OUT  # pages: benchmark_v2_meta_harness; text: benchmark_v2_meta_harness_text (mode.py)
+# Never part of the search; weak models only (user, 2026-12-05; held out in both modes). Gemma 4 31B: 66.7 % with
+# the baseline on v2 pages (strict 48.3 %, 26/303 unanswered), thinking on, CSCS ~300 s cut-off -> api.THINKING_FALLBACK.
 HELDOUT_MODELS = (api.GEMMA,)
 
 
@@ -62,6 +62,11 @@ def main() -> int:
     if not args.confirm:
         p.error("Pass --confirm to run on the held-out set")
     api.configure_limits({k: int(v) for k, v in (item.split("=", 1) for item in args.max_inflight)})
+    strong = [m for m in args.model if m in api.STRONG_EFFORT]
+    if mode.TEXT and strong:  # text strong-model transfer test (2026-12-11): never mixed with the earlier runs
+        if any(m not in api.STRONG_EFFORT and m != api.APERTUS_THINKING for m in args.model):
+            p.error("Run the strong models (and Apertus thinking) apart from Apertus, Mistral and Gemma")
+        api.use_strong_setup()
     snapshots = preflight(ROOT, common.read_manifest(HELDOUT))
     runner.JUDGE_WORKERS = args.judge_workers
     runner.JUDGES_USED = tuple(JUDGES)  # the benchmark's three judges: comparable with the baseline batches

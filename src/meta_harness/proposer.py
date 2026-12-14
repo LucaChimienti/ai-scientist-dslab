@@ -32,11 +32,13 @@ if not __package__:
 
 from swissai import ROOT, client
 from baseline_multimodal_harness.models import KIMI, Settings
-from meta_harness import frontier, lint, runner
+from meta_harness import frontier, lint, mode, runner
 
 HERE = Path(__file__).resolve().parent
-CANDIDATES = HERE / "candidates"
-READ_ROOTS = (HERE, ROOT / "data/meta_harness")
+CANDIDATES = mode.CANDIDATES                   # pages: candidates/; text: candidates_text/ (mode.py)
+READ_ROOTS = (HERE, mode.BASE)                 # pages: data/meta_harness; text: data/meta_harness_text
+# The other search's candidates (text vs pages) are never shown, so the two searches stay independent.
+HIDDEN = (mode.OTHER_CANDIDATES,)
 ID_PATTERN = re.compile(r"^c\d{3}_[a-z0-9_]{1,40}$")
 MAX_RESULT_CHARS = 30000
 SOFT_CONTEXT_TOKENS = 150_000   # ask the model to wrap up
@@ -76,6 +78,8 @@ TOOLS = [
     {"name": "finish", "description": "End the session after log_iteration, with a short summary.",
      "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
 ]
+for _tool in TOOLS:  # text mode: name its own folders (mode.paths is the identity in pages mode)
+    _tool["description"] = mode.paths(_tool["description"])
 
 
 class ToolError(Exception):
@@ -84,8 +88,9 @@ class ToolError(Exception):
 
 def resolve_readable(path: str) -> Path:
     target = (ROOT / path).resolve()
-    if not any(target == r or r in target.parents for r in READ_ROOTS):
-        raise ToolError("Only src/meta_harness/ and data/meta_harness/ can be read")
+    if not any(target == r or r in target.parents for r in READ_ROOTS) or             any(target == h or h in target.parents for h in HIDDEN):
+        raise ToolError(mode.paths("Only src/meta_harness/ (without the other search's candidates) and "
+                                   "data/meta_harness/ can be read"))
     if not target.exists():
         raise ToolError(f"No such path: {path}")
     return target
@@ -98,7 +103,7 @@ def cut(text: str, limit: int = MAX_RESULT_CHARS) -> str:
 class Session:
     def __init__(self, iteration: int, models: list[str]):
         self.iteration, self.models = iteration, models
-        self.dir = ROOT / "data/meta_harness/iterations" / str(iteration)
+        self.dir = mode.BASE / "iterations" / str(iteration)
         self.created: set[str] = set()
         self.logged: list[str] | None = None
         self.finished = False
@@ -108,7 +113,7 @@ class Session:
         target = resolve_readable(path)
         if not target.is_dir():
             raise ToolError(f"Not a directory: {path}")
-        names = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
+        names = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir() if p not in HIDDEN)
         return cut("\n".join(names) or "(empty)")
 
     def read_file(self, path: str, offset: int = 1, limit: int = 400) -> str:
@@ -129,7 +134,8 @@ class Session:
             regex = re.compile(pattern)
         except re.error as exc:
             raise ToolError(f"Bad regular expression: {exc}") from None
-        files = [target] if target.is_file() else sorted(p for p in target.rglob(glob or "*") if p.is_file())
+        files = [target] if target.is_file() else sorted(p for p in target.rglob(glob or "*") if p.is_file()
+                                                         and not any(h in p.parents for h in HIDDEN))
         out, limit = [], max(1, min(int(max_results or 100), 500))
         for f in files:
             if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".pdf"}:
@@ -148,8 +154,8 @@ class Session:
         target = (ROOT / path).resolve()
         cid = target.parent.name
         if target.name != "harness.py" or target.parent.parent != CANDIDATES or cid not in self.created:
-            raise ToolError("You can only write src/meta_harness/candidates/<id>/harness.py of a candidate you "
-                            "created in this session with copy_candidate")
+            raise ToolError(mode.paths("You can only write src/meta_harness/candidates/<id>/harness.py of a "
+                                       "candidate you created in this session with copy_candidate"))
         return target
 
     def copy_candidate(self, source: str, new_id: str) -> str:
@@ -165,8 +171,8 @@ class Session:
         (CANDIDATES / new_id).mkdir()
         shutil.copy2(src, CANDIDATES / new_id / "harness.py")
         self.created.add(new_id)
-        return (f"Created src/meta_harness/candidates/{new_id}/harness.py as a copy of {source}. Set META name "
-                f"to '{new_id}' and parent to '{source}'.")
+        return mode.paths(f"Created src/meta_harness/candidates/{new_id}/harness.py as a copy of {source}. Set "
+                          f"META name to '{new_id}' and parent to '{source}'.")
 
     def write_file(self, path: str, content: str) -> str:
         target = self._own_candidate(path)
@@ -223,7 +229,7 @@ class Session:
 
 
 def system_prompt() -> str:
-    return ((HERE / "PROPOSER.md").read_text(encoding="utf-8") + """
+    return (mode.PROPOSER_DOC.read_text(encoding="utf-8") + mode.paths("""
 
 ## Your tools (this session)
 You work only through these tools: list_dir, read_file, grep (read under src/meta_harness/ and
@@ -232,11 +238,11 @@ log_iteration, finish. You cannot run Python or the runner. The API a candidate 
 src/meta_harness/api.py; the seed is src/meta_harness/candidates/c000_baseline/harness.py.
 Work in this order: read the frontier and history, diagnose from traces and grades, create 3-6 candidates
 (copy_candidate, then write_file or edit_file; set META name and parent), run_lint each until ok,
-log_iteration once, then finish. Keep tool outputs small: use offset/limit and grep.""")
+log_iteration once, then finish. Keep tool outputs small: use offset/limit and grep."""))
 
 
 def user_prompt(iteration: int, models: list[str]) -> str:
-    return (f"You are the proposer of the meta-harness search, iteration {iteration}.\n"
+    return mode.paths(f"You are the proposer of the meta-harness search, iteration {iteration}.\n"
             "Goal: ONE common harness that improves every target model; the same code and settings run on all of them.\n"
             f"Target models: {' '.join(models)}.\n"
             "Start with data/meta_harness/frontier.md (the 'Common harness' table) and data/meta_harness/history.jsonl,\n"

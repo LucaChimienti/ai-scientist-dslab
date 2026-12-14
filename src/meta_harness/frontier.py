@@ -1,6 +1,7 @@
 """Leaderboard of every evaluated candidate, per target model, plus the iteration log.
 
   python src/meta_harness/frontier.py                        rebuild data/meta_harness/frontier.{json,md}
+  (META_HARNESS_MODE=text: data/meta_harness_text/, the text search; mode.py)
   python src/meta_harness/frontier.py log --iteration 3 --candidates c007 c008 --note "why these"
 
 Scores compare on the same exams: `screen` = the first SCREEN exams of the search set, `full` = all of
@@ -13,7 +14,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import json
 from pathlib import Path
 import sys
@@ -23,14 +23,23 @@ if not __package__:
 
 from swissai import ROOT
 from baseline_multimodal_harness import batch_common as common
+from meta_harness import mode
 
-BASE = ROOT / "data/meta_harness"
+try:
+    import fcntl
+except ImportError:  # Windows (the text search runs there): msvcrt byte-range lock instead
+    fcntl = None
+    import msvcrt
+
+BASE = mode.BASE  # pages: data/meta_harness; text: data/meta_harness_text (mode.py)
 RUNS = BASE / "runs"
 SEARCH_SET = ROOT / "data/prepared_solutions/validation_set_v1.txt"
 STORED = ROOT / "data/benchmark_sets/validation_set_v1"
 SCREEN = 4
 # The models the common harness is searched on (runner.TARGETS); the held-out models stay out of the search.
 TARGETS = ("CSCS-Inference/swiss-ai/Apertus-v1.5-70B-thinking", "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506")
+if mode.TEXT:  # text setup (user, 2026-12-05): Apertus 1.5 70B without thinking
+    TARGETS = ("CSCS-Inference/swiss-ai/Apertus-v1.5-70B", "RCP-AIaaS/mistralai/Mistral-Small-3.2-24B-Instruct-2506")
 ROLES = ("target", "target_fallback", "helper")
 
 
@@ -38,6 +47,14 @@ ROLES = ("target", "target_fallback", "helper")
 def locked():
     BASE.mkdir(parents=True, exist_ok=True)
     with (BASE / ".lock").open("w") as handle:
+        if fcntl is None:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # retries for ~10 s, then raises OSError
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield

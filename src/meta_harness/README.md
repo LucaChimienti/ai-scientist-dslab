@@ -57,6 +57,29 @@ runner answers the search set with each one and grades it with the unchanged ben
   - `helper_assisted`: some call went to a helper the candidate declared in `META["helpers"]`.
   - `dataset_text`: the candidate read the dataset transcription; this is a control.
 
+## Text search (`META_HARNESS_MODE=text`, user, 2026-12-05)
+The same method on the benchmark's **text input** (`per_problem.problem_text`: the transcription with the page
+map m5 figure descriptions), so the text and page-image results come from one protocol: same search set
+(`validation_set_v1`, screen 4, promotion rule), same proposer (Kimi K3.1 Pro), same search judge (Kimi alone),
+temperature 1.0 at the start, and the same held-out test (benchmark v2, three judges).
+- Set `META_HARNESS_MODE=text` for every script (runner, frontier, lint, proposer, test_heldout, loop.sh).
+  `mode.py` then switches the folders: candidates in `src/meta_harness/candidates_text/`, runs, frontier and
+  iterations in `data/meta_harness_text/`, held-out results in `data/benchmark_sets/benchmark_v2_meta_harness_text/`,
+  proposer instructions `PROPOSER_TEXT.md`. Without the variable everything is as before (pages).
+- Targets: Apertus 1.5 70B **without thinking** (`api.SETUP_FIXED`, a call cannot switch it on) and Mistral
+  Small 3.2. Held out: Gemma 4 31B (`test_heldout.HELDOUT_MODELS`), thinking on as in pages.
+- A candidate reads the problem with `ctx.problem_text()`; there are no page images (`ctx.problem_pages` is empty
+  and `ctx.page_png` refuses every page). The seed `candidates_text/c000_baseline` sends exactly the
+  benchmark's text prompt (unit test against `per_problem.problem_prompt(..., "text")`).
+- The two proposers never read each other's candidates (`proposer.HIDDEN`). The text loop uses the open-model
+  proposer only. `api.POLICY` gains an `input` entry in text mode only, so the pages runs stay valid.
+- Windows: `frontier.py` locks with `msvcrt` when `fcntl` is missing; `loop.sh` takes `PY=<python>` and runs under
+  Git Bash (`.gitattributes` keeps `*.sh` at LF line endings).
+```bash
+META_HARNESS_MODE=text PY=<python> src/meta_harness/loop.sh 10 > data/meta_harness_text/loop.log 2>&1
+META_HARNESS_MODE=text python -u src/meta_harness/test_heldout.py --candidate c000_baseline cBEST --confirm
+```
+
 ## Commands (from the repository root)
 ```bash
 export PYTHONPATH=src
