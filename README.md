@@ -52,6 +52,7 @@ benchmark inputs are shared privately within ETH on request.
 | `src/code_exec_harness/` | the baseline harness with a switch that lets the model run Python while answering |
 | `src/manual_harness/` | hand-designed post-stage harnesses that verify and revise saved answers |
 | `src/meta_harness/` | automated harness search (pages and text mode), held-out test and analysis scripts. Its own README explains the protocol |
+| branch `luca-meta-harness` | the first, independent text-mode harness search (stricter protocol: separate search and selection exam sets, two judges; winner `007`), kept apart from `main` as a robustness check for the search on `main` |
 | `src/answer_exams.py`, `src/score_answers.py`, `src/grade_answers.py`, `src/batch_transcribe.py`, `src/plot_results.py`, `configs/grader_v1*.json` | first evaluation (v0, October 2026): short final answers scored by exact match. Superseded by the benchmark above, kept for the record |
 | `src/plot_pipeline_scheme.py` | draws the pipeline figure |
 | `tests/` | offline unit tests (synthetic fixtures, no API calls) |
