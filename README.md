@@ -99,3 +99,8 @@ and runs are cached and frozen once validated rather than regenerated.
 
 Exams and official solutions: VMP exam collection, ETH Zurich. Compute: Swiss AI Research Platform at CSCS.
 The rubric-based grading follows the design of Arnout Devos' `command_line_scoring` toolkit.
+
+## License
+
+The code is released under the [MIT License](LICENSE). The license covers the code only; exams and
+solutions belong to their authors and are not part of this repository.
